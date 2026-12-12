@@ -1,0 +1,76 @@
+use underpressure::*;
+use std::io::Write;
+struct Rng(u64);
+impl Rng { fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 } }
+fn tmp(n: &str) -> String { let d = std::env::temp_dir().join("upa_tests"); std::fs::create_dir_all(&d).unwrap(); d.join(n).to_string_lossy().into_owned() }
+fn write_wav(path: &str, nch: u16, sr: u32, float: bool, data: &[Vec<u32>]) {
+    let n = data[0].len() as u64; let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    wav::write_header(&mut f, nch, sr, float, if float { 32 } else { 24 }, n).unwrap();
+    for t in 0..n as usize { for c in 0..nch as usize { let v = data[c][t]; if float { f.write_all(&v.to_le_bytes()).unwrap(); } else { f.write_all(&v.to_le_bytes()[0..3]).unwrap(); } } }
+}
+fn decode_all(p: &str, sel: &[Sel]) -> (Vec<Vec<u32>>, DecodeStats) {
+    let mut u = UpaFile::open(p).unwrap(); let mut out: Vec<Vec<u32>> = vec![];
+    let st = u.decode(sel, 4, false, &mut |_, chs| { if out.is_empty() { out = chs.iter().map(|_| vec![]).collect(); }
+        for (k, c) in chs.iter().enumerate() { match c { Chan::I(v) => out[k].extend(v.iter().map(|&x| (x as i32 as u32) & 0xffffff)), Chan::F(v) => out[k].extend(v) } } Ok(()) }).unwrap();
+    (out, st)
+}
+fn int_signal(nch: usize, n: usize) -> Vec<Vec<u32>> {
+    let mut r = Rng(12345);
+    (0..nch).map(|c| (0..n).map(|t| {
+        if c == 3 || (t > 20000 && t < 40000) { return 0; } // silent channel and silent section
+        let s = (t as f64 * 0.01 * (c + 1) as f64).sin() * 3_000_000.0 + ((r.next() % 2001) as f64 - 1000.0);
+        let s = if t == 50 { 8388607.0 } else if t == 51 { -8388608.0 } else { s };
+        ((s as i32) as u32) & 0xffffff }).collect()).collect()
+}
+#[test]
+fn int24_roundtrip_downmix_pair_and_selective() {
+    let (nch, n) = (6usize, 96000 * 2 + 777);
+    let data = int_signal(nch, n); let w = tmp("i24.wav"); write_wav(&w, nch as u16, 48000, false, &data);
+    for (name, root) in [("dm", RootMode::Downmix), ("pair", RootMode::Pair(0, 1))] {
+        let p = tmp(&format!("i24_{}.upa", name)); let mut o = EncodeOptions::default(); o.root = root;
+        let st = encode_file(&w, &p, &o).unwrap(); assert!(st.bytes < st.pcm_bytes);
+        let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+        let (dec, full) = decode_all(&p, &all); assert_eq!(dec, data, "{} bit-exact", name);
+        let (one, part) = decode_all(&p, &[Sel::Ch(2)]); assert_eq!(one[0], data[2]);
+        assert!(part.bytes_read < full.bytes_read, "selective read must read fewer bytes");
+        let (rt, rst) = decode_all(&p, &[Sel::Root]); assert_eq!(rt.len(), 2); assert!(rst.bytes_read < part.bytes_read || name == "pair");
+    }
+}
+#[test]
+fn float32_bitexact_with_special_values() {
+    let (nch, n) = (4usize, 30000); let mut r = Rng(99);
+    let mut data: Vec<Vec<u32>> = (0..nch).map(|c| (0..n).map(|t| {
+        if c == 2 { return 0; }
+        let x = ((t as f32) * 0.013).sin() * 0.5 + ((r.next() % 1000) as f32 - 500.0) * 1e-7; if c == 3 { (x * 1e-30).to_bits() } else { x.to_bits() } }).collect()).collect();
+    let specials = [0x8000_0000u32, 0x7fc0_0001, 0x7f80_0000, 0xff80_0000, 0x0000_0001, 0x0080_0000, 0x3f80_0000, 0x0, 0x2000_0001, 0x8000_0001];
+    for (k, &s) in specials.iter().enumerate() { data[0][1000 + k] = s; data[1][25000 + k] = s; }
+    data[1][5000] = 1e-20f32.to_bits(); data[1][5001] = (-1e-25f32).to_bits();
+    let w = tmp("f32.wav"); write_wav(&w, nch as u16, 96000, true, &data);
+    let p = tmp("f32.upa"); let st = encode_file(&w, &p, &EncodeOptions::default()).unwrap(); assert!(st.bytes < st.pcm_bytes);
+    let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+    let (dec, _) = decode_all(&p, &all); assert_eq!(dec, data, "float bits must match exactly");
+}
+#[test]
+fn silent_frames_are_one_byte() {
+    let data = vec![vec![0u32; 96000]; 8]; let w = tmp("sil.wav"); write_wav(&w, 8, 96000, false, &data);
+    let p = tmp("sil.upa"); let mut o = EncodeOptions::default(); o.root = RootMode::Pair(0, 1);
+    let st = encode_file(&w, &p, &o).unwrap();
+    // 50 frames x 6 branches x (1 len byte + 1 flag) + root (50 x 5 bytes) + header/index
+    assert!(st.bytes < 2000, "silent file is {} bytes", st.bytes);
+    let (dec, _) = decode_all(&p, &(0..8).map(Sel::Ch).collect::<Vec<_>>()); assert_eq!(dec, data);
+}
+#[test]
+fn spatial_leaves_roundtrip_exact_json() {
+    let mut j = String::from("{\"metadata_frame_rate_hz\":100,\"frames\":250,\"objects\":[");
+    for o in 0..3 { if o > 0 { j.push(','); } j.push_str(&format!("{{\"channel\":{},\"cls\":\"x\",\"azimuth_deg\":[", o + 1));
+        for t in 0..250 { if t > 0 { j.push(','); } j.push_str(&spatial::fmt_num(-4500 + (t as i64) * 7 * (o + 1), 2, 1)); }
+        j.push_str("],\"gain_linear\":["); for t in 0..250 { if t > 0 { j.push(','); } j.push_str(&spatial::fmt_num(100000 - t as i64 * 13, 5, 1)); } j.push_str("]}"); }
+    j.push_str("]}");
+    let jp = tmp("sp.json"); std::fs::write(&jp, &j).unwrap();
+    let data = int_signal(4, 48000 * 3); let w = tmp("sp.wav"); write_wav(&w, 4, 48000, false, &data);
+    let p = tmp("sp.upa"); let mut o = EncodeOptions::default(); o.spatial_json = Some(jp); encode_file(&w, &p, &o).unwrap();
+    let mut u = UpaFile::open(&p).unwrap(); let st = u.decode(&[Sel::Ch(0)], 2, true, &mut |_, _| Ok(())).unwrap();
+    assert_eq!(st.spatial_json.unwrap(), j);
+    let mut u2 = UpaFile::open(&p).unwrap(); let st2 = u2.decode(&[Sel::Ch(0)], 2, false, &mut |_, _| Ok(())).unwrap();
+    assert!(st2.bytes_read < st.bytes_read, "non-spatial decode skips Level 3 leaves");
+}

@@ -1,0 +1,21 @@
+[package]
+name = "libunderpressure"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Under Pressure (.upa) v1 lossless tree audio codec: integer LPC + rANS, profile 0x01"
+
+[lib]
+name = "underpressure"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "upa"
+path = "src/bin/upa.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

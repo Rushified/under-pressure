@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07090c">
+<title>Under Pressure (.upa) — Live WebAssembly Player</title>
+<meta name="description" content="Lossless hi-res and 360° spatial audio, decoded live in your browser by libunderpressure compiled to WebAssembly.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">UP</span><div><h1>Under Pressure <span class="ext">.upa</span></h1><p class="sub">Lossless tree audio · decoded live by WebAssembly</p></div></div>
+  <div class="badges"><span class="badge" id="fmtBadge">UPA1 · v1</span><span class="badge lic">Apache-2.0</span><span class="badge" id="wasmBadge">WASM loading…</span></div>
+</header>
+
+<main class="grid">
+  <section class="panel player">
+    <div class="label">Track</div>
+    <div class="tracks" id="tracks" role="radiogroup">
+      <button class="chip big" data-track="wtc" role="radio">🎹 Studio Piano Master<small>11-ch · 24-bit / 96 kHz</small></button>
+      <button class="chip big" data-track="orbit" role="radio">🛰️ 360° Spatial Orbit<small>12-ch · 7.1 bed + 4 objects</small></button>
+      <label class="chip big file" role="button">📂 Load Local .upa File<small id="localName">any .upa on this device</small><input type="file" id="fileIn" accept=".upa,application/octet-stream"></label>
+    </div>
+
+    <div class="now">
+      <button class="play" id="play" aria-label="Play">▶</button>
+      <div class="nowtext"><div class="title" id="title">Pick a track</div><div class="meta" id="meta">—</div>
+        <div class="status" id="status">Loading WebAssembly decoder…</div>
+        <div class="prog"><div id="progBar"></div></div></div>
+    </div>
+
+    <div class="scrub"><span id="tCur">0:00</span><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek"><span id="tDur">0:00</span></div>
+    <div class="row">
+      <div class="vol"><span>🔊</span><input type="range" id="vol" min="0" max="100" value="80" aria-label="Volume"></div>
+      <button class="chip toggle on" id="loop">🔁 Loop</button>
+    </div>
+
+    <div class="label">Tree level <span class="hint">(what the decoder reads)</span></div>
+    <div class="seg3" id="modes" role="radiogroup">
+      <button class="chip big" data-mode="1">Level 1<small>Stereo Root</small></button>
+      <button class="chip big" data-mode="2">Level 2<small>All Channels</small></button>
+      <button class="chip big" data-mode="3">Level 3<small>Spatial + Radar</small></button>
+    </div>
+
+    <div class="label">Listening rig</div>
+    <div class="seg3" id="rigs" role="radiogroup">
+      <button class="chip big" data-rig="cabin">🚙 Cybertruck Cabin<small>speakers · cabin tuning</small></button>
+      <button class="chip big" data-rig="binaural">🎧 WH-1000XM4<small>binaural HRTF</small></button>
+      <button class="chip big" data-rig="stereo">🔈 Basic Stereo<small>plain pan</small></button>
+    </div>
+  </section>
+
+  <section class="panel radarp">
+    <div class="label">360° listener radar <span class="hint" id="radarHint">top-down · front is up</span></div>
+    <canvas id="radar" width="600" height="600"></canvas>
+  </section>
+
+  <section class="panel tele">
+    <div class="label">Real-time codec telemetry</div>
+    <div class="tgrid">
+      <div><b id="tSr">—</b><span>Sample rate</span></div>
+      <div><b id="tBits">—</b><span>Bit depth</span></div>
+      <div><b id="tCh">—</b><span>Channels</span></div>
+      <div><b id="tPcm">—</b><span>Raw PCM size</span></div>
+      <div><b id="tUpa">—</b><span>.upa size</span></div>
+      <div><b id="tRatio">—</b><span>Compression (of PCM)</span></div>
+      <div class="wide"><b id="tSel">—</b><span>Selective bytes decoded (this level)</span></div>
+      <div><b id="tMs">—</b><span>WASM decode time</span></div>
+      <div><b id="tSpd">—</b><span>Speed (× real-time)</span></div>
+      <div><b id="tVer">—</b><span>Format · profile</span></div>
+    </div>
+    <div class="treebar" id="treebar"><div class="l1"></div><div class="l2"></div><div class="l3"></div><div class="rd" id="readMark"></div></div>
+    <div class="legend"><span class="k l1"></span>L1 root <span class="k l2"></span>L2 branches <span class="k l3"></span>L3 spatial <span class="k rd"></span>bytes read this level</div>
+    <p class="foot">Every byte is decoded on this device by <code>libunderpressure</code> (Rust → wasm32, zero dependencies), with per-segment checksums verified. Bit-exact lossless. <a href="https://github.com/Rushified/under-pressure">Source on GitHub</a></p>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

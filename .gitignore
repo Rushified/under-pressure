@@ -1,0 +1,4 @@
+target/
+wasm/target/
+*.wav
+ctest/test_c

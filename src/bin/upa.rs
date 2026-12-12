@@ -1,0 +1,73 @@
+use std::collections::HashMap;
+use underpressure::*;
+use underpressure::wav::{PcmReader, Seg};
+fn main() { if let Err(e) = run() { eprintln!("error: {}", e); std::process::exit(1); } }
+fn parse_sel(s: &str, u: &UpaFile) -> Result<Vec<Sel>> {
+    let mut v = vec![];
+    if let Some(p) = s.strip_prefix("preset:") { let pr = u.hdr.presets.iter().find(|x| x.0 == p).ok_or_else(|| UpaError(format!("no preset {}", p)))?;
+        return Ok(pr.1.iter().map(|&c| if c == NONE16 { Sel::Root } else { Sel::Ch(c) }).collect()); }
+    for t in s.split(',') { if t == "root" { v.push(Sel::Root); } else if t == "all" { for c in 0..u.hdr.channels { v.push(Sel::Ch(c)); } }
+        else if let Some((a, b)) = t.split_once('-') { let a: u16 = a.parse().map_err(|_| UpaError("bad range".into()))?; let b: u16 = b.parse().map_err(|_| UpaError("bad range".into()))?; for c in a..=b { v.push(Sel::Ch(c)); } }
+        else { v.push(Sel::Ch(t.parse().map_err(|_| UpaError(format!("bad channel {}", t)))?)); } }
+    Ok(v)
+}
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut pos = vec![]; let mut fl: HashMap<String, String> = HashMap::new(); let mut i = 1;
+    while i < args.len() { let a = &args[i]; if let Some(k) = a.strip_prefix("--") { if matches!(k, "raw" | "no-root-pred" | "spatial-out") { fl.insert(k.into(), "1".into()); } else { fl.insert(k.into(), args.get(i + 1).cloned().unwrap_or_default()); i += 1; } } else { pos.push(a.clone()); } i += 1; }
+    let th: usize = fl.get("threads").and_then(|t| t.parse().ok()).unwrap_or_else(par::threads_default);
+    match args.get(0).map(|s| s.as_str()) {
+        Some("encode") => {
+            let mut o = EncodeOptions::default(); o.threads = th;
+            if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
+            if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
+            if let Some(v) = fl.get("max-order") { o.max_order = v.parse().map_err(|_| UpaError("max-order".into()))?; }
+            if let Some(v) = fl.get("root") { if let Some(p) = v.strip_prefix("pair:") { let (a, b) = p.split_once(',').ok_or_else(|| UpaError("pair:a,b".into()))?; o.root = RootMode::Pair(a.parse().unwrap(), b.parse().unwrap()); } }
+            if fl.contains_key("no-root-pred") { o.root_pred = false; }
+            if let Some(v) = fl.get("layout") { o.layout_az = Some(v.split(',').map(|x| x.parse().unwrap_or(0.0)).collect()); }
+            if let Some(v) = fl.get("spatial") { o.spatial_json = Some(v.clone()); }
+            if let Some(v) = fl.get("max-seconds") { o.max_seconds = v.parse().ok(); }
+            if let Some(v) = fl.get("preset") { for p in v.split(';') { if let Some((n, l)) = p.split_once('=') { let mut cs = vec![];
+                for t in l.split(',') { if let Some((a, b)) = t.split_once('-') { for c in a.parse::<u16>().unwrap()..=b.parse::<u16>().unwrap() { cs.push(c); } } else { cs.push(t.parse().unwrap()); } } o.presets.push((n.into(), cs)); } } }
+            let st = encode_file(&pos[0], &pos[1], &o)?;
+            let br: Vec<String> = st.branch_bytes.iter().map(|(n, b)| format!("{{\"name\":\"{}\",\"bytes\":{}}}", n, b)).collect();
+            println!("{{\"bytes\":{},\"pcm_bytes\":{},\"pct\":{:.4},\"encode_s\":{:.3},\"samples\":{},\"frame_size\":{},\"header_index_bytes\":{},\"spatial_static_bytes\":{},\"downmix_gain\":{:.6},\"branches\":[{}]}}",
+                st.bytes, st.pcm_bytes, 100.0 * st.bytes as f64 / st.pcm_bytes as f64, st.secs, st.total_samples, st.frame_size, st.overhead_bytes, st.spatial_static_bytes, st.downmix_master_gain, br.join(","));
+        }
+        Some("decode") => {
+            let u = UpaFile::open(&pos[0])?; let sel = parse_sel(fl.get("channels").map(|s| s.as_str()).unwrap_or("all"), &u)?; drop(u);
+            let st = decode_to_file(&pos[0], &pos[1], &sel, fl.contains_key("raw"), th)?;
+            eprintln!("{{\"bytes_read\":{},\"reads\":{},\"decode_s\":{:.3},\"samples\":{}}}", st.bytes_read, st.reads, st.secs, st.samples);
+        }
+        Some("verify") => {
+            // verify <orig.wav> <file.upa> [--channels sel] [--spatial orig.json]
+            let mut rd = PcmReader::open(&pos[0])?; let mut u = UpaFile::open(&pos[1])?; let flen = u.file_len; let hb = u.bytes_read;
+            let sel = parse_sel(fl.get("channels").map(|s| s.as_str()).unwrap_or("all"), &u)?;
+            let want_sp = fl.contains_key("spatial");
+            let mut mism = 0u64; let mut cmp_s = 0f64; let mut compared = 0u64;
+            let st = u.decode(&sel, th, want_sp, &mut |start, chs| {
+                let t = clock(); let n = match &chs[0] { Chan::I(v) => v.len(), Chan::F(v) => v.len() };
+                let orig = rd.read_seg(start, n, th)?; let mut k = 0;
+                for s in &sel { match s { Sel::Root => { k += 2; } Sel::Ch(c) => { let c = *c as usize;
+                    match (&orig, &chs[k]) { (Seg::I(o), Chan::I(d)) => { if o[c] != *d { mism += 1; } } (Seg::F(o), Chan::F(d)) => { if o[c] != *d { mism += 1; } } _ => mism += 1 }
+                    compared += n as u64; k += 1; } } }
+                cmp_s += clock() - t; Ok(())
+            })?;
+            let mut sp_ok = String::from("null");
+            if want_sp { let orig = std::fs::read_to_string(&fl["spatial"])?; let dec = st.spatial_json.clone().unwrap_or_default(); sp_ok = (orig == dec).to_string();
+                if let Some(p) = fl.get("spatial-out-path") { std::fs::write(p, &dec)?; } }
+            println!("{{\"bitexact\":{},\"mismatched_channel_segments\":{},\"samples_compared\":{},\"spatial_json_identical\":{},\"bytes_read\":{},\"header_index_bytes\":{},\"upa_bytes\":{},\"pct_of_upa\":{:.3},\"reads\":{},\"decode_s\":{:.3}}}",
+                mism == 0, mism, compared, sp_ok, st.bytes_read + hb, hb, flen, 100.0 * (st.bytes_read + hb) as f64 / flen as f64, st.reads, st.secs - cmp_s);
+        }
+        Some("info") => {
+            let u = UpaFile::open(&pos[0])?; let h = &u.hdr;
+            println!("UPA1 sr={} fmt={} ch={} frame={} seg_frames={} samples={} segments={} root_mode={} root_pred={} branches={} file={} bytes",
+                h.sample_rate, h.format, h.channels, h.frame_size, h.frames_per_seg, h.total_samples, h.nseg, h.root_mode, h.root_pred, h.branches.len(), u.file_len);
+            let mut tot = vec![0u64; h.branches.len()]; for (_, e) in &u.index { for (b, x) in e.iter().enumerate() { tot[b] += x.0 as u64; } }
+            for (b, br) in h.branches.iter().enumerate() { println!("  [{}] L{} kind={} ch={} {} bytes={}", b, br.level, br.kind, br.channel, br.name, tot[b]); }
+            for (n, l) in &h.presets { println!("  preset {} = {:?}", n, l); }
+        }
+        _ => { eprintln!("usage: upa encode|decode|verify|info ..."); std::process::exit(2); }
+    }
+    Ok(())
+}

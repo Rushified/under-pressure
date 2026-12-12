@@ -1,0 +1,343 @@
+//! .upa container: header + front-loaded byte-offset tree index (per 1 s segment, per branch), then branch blobs.
+use crate::bits::*;
+use crate::frame;
+use crate::lpc::tukey;
+use crate::par::par_map;
+use crate::spatial::{self, SpatialModel};
+use crate::wav::{self, PcmReader, Seg};
+use crate::{err, Result, UpaError};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+/// Wall clock in seconds (0 on wasm32-unknown-unknown, where std::time::Instant is unavailable; the JS host times calls instead).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn clock() -> f64 { use std::sync::OnceLock; static T0: OnceLock<std::time::Instant> = OnceLock::new(); T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() }
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn clock() -> f64 { 0.0 }
+
+pub const MAGIC: &[u8; 4] = b"UPA1";
+pub const FMT_INT24: u8 = 1;
+pub const FMT_F32: u8 = 2;
+pub const BR_ROOT: u8 = 0;
+pub const BR_CHANNEL: u8 = 1;
+pub const BR_SPATIAL: u8 = 2;
+pub const ROOT_DOWNMIX: u8 = 0;
+pub const ROOT_PAIR: u8 = 1;
+pub const NONE16: u16 = 0xFFFF;
+const H0: u64 = 0xcbf29ce484222325;
+const HP: u64 = 0x100000001b3;
+
+#[derive(Clone, Debug)]
+pub struct Branch { pub kind: u8, pub level: u8, pub channel: u16, pub parent: u16, pub name: String }
+#[derive(Clone, Debug)]
+pub struct Header {
+    pub sample_rate: u32, pub format: u8, pub profile: u8, pub channels: u16, pub frame_size: u32, pub frames_per_seg: u32,
+    pub total_samples: u64, pub nseg: u32, pub root_mode: u8, pub root_a: u16, pub root_b: u16, pub root_pred: bool,
+    pub branches: Vec<Branch>, pub presets: Vec<(String, Vec<u16>)>, pub spatial_off: u64, pub spatial_len: u64,
+}
+fn put_str(b: &mut Vec<u8>, s: &str) { let s = &s.as_bytes()[..s.len().min(255)]; b.push(s.len() as u8); b.extend_from_slice(s); }
+struct Rd<'a> { b: &'a [u8], p: usize }
+impl<'a> Rd<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> { if self.p + n > self.b.len() { return err("header eof"); } let s = &self.b[self.p..self.p + n]; self.p += n; Ok(s) }
+    fn u8(&mut self) -> Result<u8> { Ok(self.take(1)?[0]) }
+    fn u16(&mut self) -> Result<u16> { Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap())) }
+    fn u32(&mut self) -> Result<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn u64(&mut self) -> Result<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
+    fn s(&mut self) -> Result<String> { let n = self.u8()? as usize; Ok(String::from_utf8_lossy(self.take(n)?).into_owned()) }
+}
+impl Header {
+    pub fn seg_samples(&self) -> u64 { self.frame_size as u64 * self.frames_per_seg as u64 }
+    pub fn index_len(&self) -> usize { self.nseg as usize * (8 + 8 * self.branches.len()) }
+    pub fn bytes_per_sample(&self) -> usize { if self.format == FMT_F32 { 4 } else { 3 } }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::new(); b.extend_from_slice(MAGIC); b.extend(1u16.to_le_bytes()); b.extend(0u16.to_le_bytes()); b.extend(0u32.to_le_bytes());
+        b.extend(self.sample_rate.to_le_bytes()); b.push(self.format); b.push(self.profile); b.extend(self.channels.to_le_bytes());
+        b.extend(self.frame_size.to_le_bytes()); b.extend(self.frames_per_seg.to_le_bytes()); b.extend(self.total_samples.to_le_bytes()); b.extend(self.nseg.to_le_bytes());
+        b.push(self.root_mode); b.extend(self.root_a.to_le_bytes()); b.extend(self.root_b.to_le_bytes()); b.push(self.root_pred as u8);
+        b.extend((self.branches.len() as u32).to_le_bytes());
+        for br in &self.branches { b.push(br.kind); b.push(br.level); b.extend(br.channel.to_le_bytes()); b.extend(br.parent.to_le_bytes()); put_str(&mut b, &br.name); }
+        b.extend((self.presets.len() as u16).to_le_bytes());
+        for (n, l) in &self.presets { put_str(&mut b, n); b.extend((l.len() as u16).to_le_bytes()); for c in l { b.extend(c.to_le_bytes()); } }
+        b.extend(self.spatial_off.to_le_bytes()); b.extend(self.spatial_len.to_le_bytes());
+        let hl = b.len() as u32; b[8..12].copy_from_slice(&hl.to_le_bytes()); b
+    }
+    pub fn from_bytes(b: &[u8]) -> Result<Header> {
+        let mut r = Rd { b, p: 0 };
+        if r.take(4)? != MAGIC { return err("not a .upa file"); }
+        let ver = r.u16()?; if ver != 1 { return err("unsupported .upa version"); } r.u16()?; r.u32()?;
+        let sample_rate = r.u32()?; let format = r.u8()?; let profile = r.u8()?; let channels = r.u16()?;
+        if profile != crate::PROFILE_LPC_RANS { return err("unsupported codec profile"); }
+        let frame_size = r.u32()?; let frames_per_seg = r.u32()?; let total_samples = r.u64()?; let nseg = r.u32()?;
+        let root_mode = r.u8()?; let root_a = r.u16()?; let root_b = r.u16()?; let root_pred = r.u8()? != 0;
+        let nb = r.u32()? as usize; let mut branches = Vec::new();
+        for _ in 0..nb { branches.push(Branch { kind: r.u8()?, level: r.u8()?, channel: r.u16()?, parent: r.u16()?, name: r.s()? }); }
+        let np = r.u16()? as usize; let mut presets = Vec::new();
+        for _ in 0..np { let n = r.s()?; let k = r.u16()? as usize; let mut l = Vec::new(); for _ in 0..k { l.push(r.u16()?); } presets.push((n, l)); }
+        let spatial_off = r.u64()?; let spatial_len = r.u64()?;
+        if frame_size == 0 || frames_per_seg == 0 { return err("bad frame size"); }
+        Ok(Header { sample_rate, format, profile, channels, frame_size, frames_per_seg, total_samples, nseg, root_mode, root_a, root_b, root_pred, branches, presets, spatial_off, spatial_len })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum RootMode { Downmix, Pair(u16, u16) }
+#[derive(Clone, Debug)]
+pub struct EncodeOptions { pub frame_ms: f64, pub seg_frames: u32, pub root: RootMode, pub root_pred: bool, pub layout_az: Option<Vec<f64>>,
+    pub spatial_json: Option<String>, pub max_seconds: Option<f64>, pub threads: usize, pub max_order: usize, pub presets: Vec<(String, Vec<u16>)> }
+impl Default for EncodeOptions {
+    fn default() -> Self { EncodeOptions { frame_ms: 20.0, seg_frames: 50, root: RootMode::Downmix, root_pred: true, layout_az: None, spatial_json: None,
+        max_seconds: None, threads: crate::par::threads_default(), max_order: 12, presets: vec![] } }
+}
+#[derive(Debug, Default, Clone)]
+pub struct EncodeStats { pub bytes: u64, pub pcm_bytes: u64, pub secs: f64, pub total_samples: u64, pub frame_size: u32, pub overhead_bytes: u64, pub spatial_static_bytes: u64, pub branch_bytes: Vec<(String, u64)>, pub downmix_master_gain: f64 }
+
+fn pan(az: f64) -> (f64, f64) { let s = az.to_radians().sin().clamp(-1.0, 1.0); let th = (s + 1.0) * std::f64::consts::FRAC_PI_4; (th.sin(), th.cos()) }
+struct Downmix { stat: Vec<(f64, f64)>, dynm: Vec<Option<(Vec<f64>, Vec<f64>)>>, md_rate: u64, master: f64 }
+impl Downmix {
+    fn new(nch: usize, layout: &Option<Vec<f64>>, sp: Option<&SpatialModel>) -> Downmix {
+        let mut stat: Vec<(f64, f64)> = (0..nch).map(|c| if nch == 1 { (0.7071, 0.7071) } else if c % 2 == 0 { pan(30.0) } else { pan(-30.0) }).collect();
+        let mut dynm = vec![None; nch]; let mut md_rate = 0;
+        if let Some(l) = layout { for (c, &az) in l.iter().enumerate().take(nch) { stat[c] = pan(az); } }
+        if let Some(sp) = sp { md_rate = sp.md_rate;
+            for &(c, az, lfe) in &sp.bed { if (c as usize) < nch { stat[c as usize] = if lfe { (0.0, 0.0) } else { pan(az) }; } }
+            for (c, az, g) in &sp.obj_pan { if (*c as usize) < nch && md_rate > 0 { dynm[*c as usize] = Some((az.clone(), g.clone())); } } }
+        let active = (0..nch).filter(|&c| stat[c].0 + stat[c].1 > 0.0 || dynm[c].is_some()).count().max(1);
+        Downmix { stat, dynm, md_rate, master: 1.0 / (active as f64).sqrt() }
+    }
+    fn mix(&self, seg: &Seg, start: u64, cnt: usize, sr: u32, threads: usize) -> (Vec<f64>, Vec<f64>) {
+        let nch = match seg { Seg::I(v) => v.len(), Seg::F(v) => v.len() };
+        let chunk = (cnt + threads - 1) / threads.max(1);
+        let parts = par_map(threads.max(1), threads, |t| {
+            let a = (t * chunk).min(cnt); let b = ((t + 1) * chunk).min(cnt); let mut l = vec![0f64; b - a]; let mut r = vec![0f64; b - a];
+            let mut i = a;
+            while i < b {
+                let (k, e) = if self.md_rate > 0 { let k = ((start + i as u64) as u128 * self.md_rate as u128 / sr as u128) as u64;
+                    let nb = (((k + 1) as u128 * sr as u128 + self.md_rate as u128 - 1) / self.md_rate as u128) as u64; (k as usize, ((nb - start) as usize).min(b).max(i + 1)) } else { (0, b) };
+                for c in 0..nch {
+                    let (gl, gr) = match &self.dynm[c] { Some((az, g)) => { let kk = k.min(az.len() - 1); let gg = if g.is_empty() { 1.0 } else { g[k.min(g.len() - 1)] }; let p = pan(az[kk]); (p.0 * gg, p.1 * gg) } None => self.stat[c] };
+                    if gl == 0.0 && gr == 0.0 { continue; }
+                    match seg { Seg::I(v) => for j in i..e { let x = v[c][j] as f64; l[j - a] += gl * x; r[j - a] += gr * x; },
+                                Seg::F(v) => for j in i..e { let x = f32::from_bits(v[c][j]) as f64; l[j - a] += gl * x; r[j - a] += gr * x; } }
+                }
+                i = e;
+            }
+            (l, r)
+        });
+        let mut l = Vec::with_capacity(cnt); let mut r = Vec::with_capacity(cnt);
+        for (pl, pr) in parts { l.extend(pl.iter().map(|x| x * self.master)); r.extend(pr.iter().map(|x| x * self.master)); }
+        (l, r)
+    }
+}
+enum RootSig { I(Vec<i64>, Vec<i64>), F(Vec<u32>, Vec<u32>) }
+fn h_i(mut h: u64, x: &[i64]) -> u64 { for &v in x { h = (h ^ (v as u64)).wrapping_mul(HP); } h }
+fn h_f(mut h: u64, x: &[u32]) -> u64 { for &v in x { h = (h ^ v as u64).wrapping_mul(HP); } h }
+fn fold(hs: &[u64]) -> u32 { let mut s = H0; for &h in hs { s = (s ^ h).wrapping_mul(HP).rotate_left(17); } (s ^ (s >> 32)) as u32 }
+
+pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeStats> {
+    let t0 = clock();
+    let mut rdr = PcmReader::open(inp)?; let info = rdr.info.clone();
+    let format = if info.float && info.bits == 32 { FMT_F32 } else if !info.float && info.bits == 24 { FMT_INT24 } else { return err(format!("unsupported sample format: {}-bit float={}", info.bits, info.float)); };
+    let nch = info.channels as usize; let sr = info.sample_rate; let th = o.threads.max(1);
+    let mut total = info.data_len / info.block_align as u64;
+    if let Some(s) = o.max_seconds { total = total.min((s * sr as f64).round() as u64); }
+    let fs = ((sr as f64) * o.frame_ms / 1000.0).round().max(16.0) as usize;
+    let seg = fs as u64 * o.seg_frames as u64; let nseg = ((total + seg - 1) / seg) as u32;
+    let sp = match &o.spatial_json { Some(p) => Some(SpatialModel::build(&std::fs::read_to_string(p)?, nch)?), None => None };
+    let (root_mode, ra, rb) = match o.root { RootMode::Downmix => (ROOT_DOWNMIX, NONE16, NONE16),
+        RootMode::Pair(a, b) => { if a as usize >= nch || b as usize >= nch || a == b { return err("bad root pair"); } (ROOT_PAIR, a, b) } };
+    let mut branches = vec![Branch { kind: BR_ROOT, level: 1, channel: NONE16, parent: NONE16, name: if root_mode == ROOT_PAIR { format!("L1 Stereo Root (ch{}+ch{})", ra, rb) } else { "L1 Stereo Root (downmix)".into() } }];
+    let mut ch_branch = vec![0u16; nch];
+    for c in 0..nch { if root_mode == ROOT_PAIR && (c as u16 == ra || c as u16 == rb) { continue; } ch_branch[c] = branches.len() as u16; branches.push(Branch { kind: BR_CHANNEL, level: 2, channel: c as u16, parent: 0, name: format!("L2 ch{}", c) }); }
+    let n_audio = branches.len();
+    let leaf_chans: Vec<u16> = sp.as_ref().map(|s| s.leaf_channels()).unwrap_or_default();
+    for &c in &leaf_chans { branches.push(Branch { kind: BR_SPATIAL, level: 3, channel: c, parent: ch_branch[c as usize], name: format!("L3 spatial ch{}", c) }); }
+    let mut dm = if root_mode == ROOT_DOWNMIX { Some(Downmix::new(nch, &o.layout_az, sp.as_ref())) } else { None };
+    if let Some(d) = &mut dm { if format == FMT_INT24 {
+        d.master = 1.0; let mut peak = 0f64;
+        for s in 0..nseg as u64 { let st = s * seg; let cnt = (total - st).min(seg) as usize; let sg = rdr.read_seg(st, cnt, th)?; let (l, r) = d.mix(&sg, st, cnt, sr, th);
+            for v in l.iter().chain(r.iter()) { peak = peak.max(v.abs()); } }
+        d.master = if peak > 0.0 { (8388607.0 * 0.98 / peak).min(1.0) } else { 1.0 };
+    } }
+    let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
+    let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_LPC_RANS, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
+        total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, root_pred: o.root_pred && format == FMT_INT24, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
+    let hb = hdr.to_bytes(); let il = hdr.index_len();
+    let mut file = File::create(outp)?; file.write_all(&hb)?; file.write_all(&vec![0u8; il])?;
+    let mut pos = (hb.len() + il) as u64;
+    if let Some(s) = &sp { let sb = s.static_blob(); hdr.spatial_off = pos; hdr.spatial_len = sb.len() as u64; file.write_all(&sb)?; pos += sb.len() as u64; }
+    let mut w = BufWriter::with_capacity(1 << 22, file);
+    let window = tukey(fs); let mo = o.max_order; let rp = hdr.root_pred;
+    let mut index: Vec<u8> = Vec::with_capacity(il); let mut br_tot = vec![0u64; branches.len()];
+    for s in 0..nseg as u64 {
+        let st = s * seg; let cnt = (total - st).min(seg) as usize;
+        let chans = rdr.read_seg(st, cnt, th)?;
+        let root = match (&dm, &chans) {
+            (Some(d), Seg::I(_)) => { let (l, r) = d.mix(&chans, st, cnt, sr, th); let cv = |v: Vec<f64>| v.into_iter().map(|x| (x.round() as i64).clamp(-8388608, 8388607)).collect(); RootSig::I(cv(l), cv(r)) }
+            (Some(d), Seg::F(_)) => { let (l, r) = d.mix(&chans, st, cnt, sr, th); let cv = |v: Vec<f64>| v.into_iter().map(|x| (x as f32).to_bits()).collect(); RootSig::F(cv(l), cv(r)) }
+            (None, Seg::I(v)) => RootSig::I(v[ra as usize].clone(), v[rb as usize].clone()),
+            (None, Seg::F(v)) => RootSig::F(v[ra as usize].clone(), v[rb as usize].clone()),
+        };
+        let nfr = (cnt + fs - 1) / fs;
+        let tasks: Vec<(usize, usize)> = (0..n_audio).flat_map(|b| (0..nfr).map(move |fi| (b, fi))).collect();
+        let res = par_map(tasks.len(), th, |ti| {
+            let (b, fi) = tasks[ti]; let a = fi * fs; let e = (a + fs).min(cnt);
+            if b == 0 { match &root {
+                RootSig::I(l, r) => (frame::encode_root_int(&l[a..e], &r[a..e], &window, mo), h_i(h_i(H0, &l[a..e]), &r[a..e])),
+                RootSig::F(l, r) => (frame::encode_root_float(&l[a..e], &r[a..e], &window, mo), h_f(h_f(H0, &l[a..e]), &r[a..e])) } }
+            else { let c = branches[b].channel as usize; match &chans {
+                Seg::I(v) => { let rt = match (&root, rp) { (RootSig::I(l, r), true) => Some([&l[a..e], &r[a..e]]), _ => None };
+                    (frame::encode_int_frame(&v[c][a..e], rt, &window, mo), h_i(H0, &v[c][a..e])) }
+                Seg::F(v) => (frame::encode_float_frame(&v[c][a..e], &window, mo), h_f(H0, &v[c][a..e])) } }
+        });
+        index.extend(pos.to_le_bytes());
+        for b in 0..n_audio {
+            let mut blob = Vec::new(); let mut hs = Vec::with_capacity(nfr);
+            for fi in 0..nfr { let (fb, h) = &res[b * nfr + fi]; put_uv(&mut blob, fb.len() as u64); blob.extend_from_slice(fb); hs.push(*h); }
+            w.write_all(&blob)?; pos += blob.len() as u64; br_tot[b] += blob.len() as u64;
+            index.extend((blob.len() as u32).to_le_bytes()); index.extend(fold(&hs).to_le_bytes());
+        }
+        if let Some(spm) = &sp { for (li, &c) in leaf_chans.iter().enumerate() {
+            let mut vals: Vec<&[i64]> = vec![]; let mut h = H0;
+            for (si, sd) in spm.series.iter().enumerate() { if sd.channel == c { let (a, b) = spatial::leaf_range(s, seg, sr, spm.md_rate, spm.values[si].len()); vals.push(&spm.values[si][a..b]); h = h_i(h, &spm.values[si][a..b]); } }
+            let blob = spatial::encode_leaf(&vals); w.write_all(&blob)?; pos += blob.len() as u64; br_tot[n_audio + li] += blob.len() as u64;
+            index.extend((blob.len() as u32).to_le_bytes()); index.extend(fold(&[h]).to_le_bytes());
+        } }
+    }
+    let mut file = w.into_inner().map_err(|e| UpaError(format!("flush: {}", e)))?;
+    file.seek(SeekFrom::Start(0))?; let hb2 = hdr.to_bytes(); if hb2.len() != hb.len() { return err("header size changed"); }
+    file.write_all(&hb2)?; file.write_all(&index)?; file.sync_all()?;
+    Ok(EncodeStats { bytes: pos, pcm_bytes: total * info.block_align as u64, secs: clock() - t0, total_samples: total, frame_size: fs as u32,
+        overhead_bytes: (hb.len() + il) as u64, spatial_static_bytes: hdr.spatial_len,
+        branch_bytes: branches.iter().zip(br_tot).map(|(b, t)| (b.name.clone(), t)).collect(), downmix_master_gain: dm.map(|d| d.master).unwrap_or(1.0) })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sel { Root, Ch(u16) }
+pub enum Chan { I(Vec<i64>), F(Vec<u32>) }
+#[derive(Debug, Default, Clone)]
+pub struct DecodeStats { pub bytes_read: u64, pub reads: u64, pub secs: f64, pub samples: u64, pub spatial_json: Option<String> }
+enum Src { F(File), M(Vec<u8>) }
+pub struct UpaFile { f: Src, pub hdr: Header, pub file_len: u64, pub index: Vec<(u64, Vec<(u32, u32)>)>, pub bytes_read: u64, pub reads: u64 }
+impl UpaFile {
+    pub fn open(path: &str) -> Result<UpaFile> {
+        let f = File::open(path)?; let file_len = f.metadata()?.len();
+        UpaFile::with_src(Src::F(f), file_len)
+    }
+    /// Open a .upa held in memory (used by the WebAssembly build). Byte accounting still counts only the ranges the decoder touches.
+    pub fn from_bytes(buf: Vec<u8>) -> Result<UpaFile> { let n = buf.len() as u64; UpaFile::with_src(Src::M(buf), n) }
+    fn with_src(f: Src, file_len: u64) -> Result<UpaFile> {
+        let mut u = UpaFile { f, hdr: Header::from_bytes(&[0u8; 0]).unwrap_or_else(|_| dummy_header()), file_len, index: vec![], bytes_read: 0, reads: 0 };
+        let h12 = u.read_at(0, 12)?; if &h12[0..4] != MAGIC { return err("not a .upa file"); }
+        let hl = u32::from_le_bytes(h12[8..12].try_into().unwrap()) as usize;
+        let rest = u.read_at(12, hl.saturating_sub(12))?; let mut hb = h12; hb.extend(rest);
+        u.hdr = Header::from_bytes(&hb)?;
+        let ib = u.read_at(hl as u64, u.hdr.index_len())?; let nb = u.hdr.branches.len(); let mut p = 0;
+        for _ in 0..u.hdr.nseg { let off = u64::from_le_bytes(ib[p..p + 8].try_into().unwrap()); p += 8; let mut e = Vec::with_capacity(nb);
+            for _ in 0..nb { e.push((u32::from_le_bytes(ib[p..p + 4].try_into().unwrap()), u32::from_le_bytes(ib[p + 4..p + 8].try_into().unwrap()))); p += 8; }
+            u.index.push((off, e)); }
+        Ok(u)
+    }
+    fn read_at(&mut self, off: u64, len: usize) -> Result<Vec<u8>> {
+        let b = match &mut self.f {
+            Src::F(f) => { f.seek(SeekFrom::Start(off))?; let mut b = vec![0u8; len]; f.read_exact(&mut b)?; b }
+            Src::M(m) => { let a = off as usize; if a.checked_add(len).map_or(true, |e| e > m.len()) { return err("read past end of .upa"); } m[a..a + len].to_vec() } };
+        self.bytes_read += len as u64; self.reads += 1; Ok(b)
+    }
+    pub fn branch_of_channel(&self, c: u16) -> Option<usize> {
+        if self.hdr.root_mode == ROOT_PAIR && (c == self.hdr.root_a || c == self.hdr.root_b) { return Some(0); }
+        self.hdr.branches.iter().position(|b| b.kind == BR_CHANNEL && b.channel == c)
+    }
+    pub fn decode(&mut self, sel: &[Sel], threads: usize, want_spatial: bool, sink: &mut dyn FnMut(u64, &[Chan]) -> Result<()>) -> Result<DecodeStats> {
+        let n = self.hdr.nseg; self.decode_range(sel, threads, want_spatial, 0, n, sink)
+    }
+    /// Decode segments [seg_from, seg_to) only (1 s segments). Spatial leaves for those segments are returned as JSON only when the range is the whole file.
+    pub fn decode_range(&mut self, sel: &[Sel], threads: usize, want_spatial: bool, seg_from: u32, seg_to: u32, sink: &mut dyn FnMut(u64, &[Chan]) -> Result<()>) -> Result<DecodeStats> {
+        let t0 = clock(); let b0 = self.bytes_read; let r0 = self.reads;
+        let hdr = self.hdr.clone(); let nb = hdr.branches.len(); let seg = hdr.seg_samples(); let fs = hdr.frame_size as usize; let flt = hdr.format == FMT_F32;
+        for s in sel { if let Sel::Ch(c) = s { if self.branch_of_channel(*c).is_none() { return err(format!("no such channel {}", c)); } } }
+        let mut need = vec![false; nb];
+        let any_ch = sel.iter().any(|s| matches!(s, Sel::Ch(_)));
+        need[0] = sel.contains(&Sel::Root) || (hdr.root_pred && any_ch);
+        for s in sel { if let Sel::Ch(c) = s { need[self.branch_of_channel(*c).unwrap()] = true; } }
+        let mut sst = None; let mut svals: Vec<Vec<i64>> = vec![];
+        if want_spatial && hdr.spatial_len > 0 {
+            let sb = self.read_at(hdr.spatial_off, hdr.spatial_len as usize)?; let st = spatial::parse_static(&sb)?;
+            svals = st.series.iter().map(|_| vec![]).collect(); sst = Some(st);
+            for (b, br) in hdr.branches.iter().enumerate() { if br.kind == BR_SPATIAL { need[b] = true; } }
+        }
+        let mut samples = 0u64;
+        let seg_to = seg_to.min(hdr.nseg); let full = seg_from == 0 && seg_to == hdr.nseg;
+        for s in seg_from.min(seg_to) as usize..seg_to as usize {
+            let st = s as u64 * seg; let cnt = (hdr.total_samples - st).min(seg) as usize; let nfr = (cnt + fs - 1) / fs;
+            let (soff, ent) = self.index[s].clone();
+            let mut offs = vec![0u64; nb]; let mut o = soff; for b in 0..nb { offs[b] = o; o += ent[b].0 as u64; }
+            let mut blobs: Vec<Option<Vec<u8>>> = vec![None; nb];
+            let mut b = 0;
+            while b < nb { if !need[b] { b += 1; continue; } let a = b; while b < nb && need[b] { b += 1; }
+                let len: u64 = (a..b).map(|k| ent[k].0 as u64).sum(); let data = self.read_at(offs[a], len as usize)?;
+                let mut p = 0; for k in a..b { let l = ent[k].0 as usize; blobs[k] = Some(data[p..p + l].to_vec()); p += l; } }
+            let split = |blob: &[u8]| -> Result<Vec<(usize, usize)>> { let mut p = 0; let mut v = vec![]; while p < blob.len() { let l = get_uv(blob, &mut p)? as usize; if p + l > blob.len() { return err("frame overrun"); } v.push((p, l)); p += l; } Ok(v) };
+            let fsize = |fi: usize| (cnt - fi * fs).min(fs);
+            let mut root: Option<(Chan, Chan)> = None;
+            if need[0] {
+                let blob = blobs[0].take().unwrap(); let fr = split(&blob)?; if fr.len() != nfr { return err("root frame count"); }
+                let out = par_map(nfr, threads, |fi| -> Result<(Chan, Chan)> { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1];
+                    Ok(if flt { let (l, r) = frame::decode_root_float(d, fsize(fi))?; (Chan::F(l), Chan::F(r)) } else { let (l, r) = frame::decode_root_int(d, fsize(fi))?; (Chan::I(l), Chan::I(r)) }) });
+                let (mut l, mut r) = if flt { (Chan::F(vec![]), Chan::F(vec![])) } else { (Chan::I(vec![]), Chan::I(vec![])) }; let mut hs = vec![];
+                for x in out { let (a, b) = x?; match (&mut l, &mut r, a, b) {
+                    (Chan::I(l), Chan::I(r), Chan::I(a), Chan::I(b)) => { hs.push(h_i(h_i(H0, &a), &b)); l.extend(a); r.extend(b); }
+                    (Chan::F(l), Chan::F(r), Chan::F(a), Chan::F(b)) => { hs.push(h_f(h_f(H0, &a), &b)); l.extend(a); r.extend(b); }
+                    _ => unreachable!() } }
+                if fold(&hs) != ent[0].1 { return err(format!("checksum mismatch: segment {} root", s)); }
+                root = Some((l, r));
+            }
+            let chb: Vec<usize> = (1..nb).filter(|&b| need[b] && hdr.branches[b].kind == BR_CHANNEL).collect();
+            let frs: Vec<Vec<(usize, usize)>> = chb.iter().map(|&b| split(blobs[b].as_ref().unwrap())).collect::<Result<_>>()?;
+            for f in &frs { if f.len() != nfr { return err("frame count"); } }
+            let rootref = &root; let blobsr = &blobs;
+            let dec = par_map(chb.len() * nfr, threads, |ti| -> Result<Chan> {
+                let (bi, fi) = (ti / nfr, ti % nfr); let blob = blobsr[chb[bi]].as_ref().unwrap(); let (p, l) = frs[bi][fi]; let d = &blob[p..p + l]; let n = fsize(fi);
+                if flt { Ok(Chan::F(frame::decode_float_frame(d, n)?)) } else {
+                    let rt = match rootref { Some((Chan::I(a), Chan::I(b))) => Some([&a[fi * fs..fi * fs + n], &b[fi * fs..fi * fs + n]]), _ => None };
+                    Ok(Chan::I(frame::decode_int_frame(d, n, rt)?)) }
+            });
+            let mut chans: Vec<Chan> = Vec::with_capacity(chb.len()); let mut it = dec.into_iter();
+            for (bi, &b) in chb.iter().enumerate() { let mut hs = vec![]; let mut acc = if flt { Chan::F(Vec::with_capacity(cnt)) } else { Chan::I(Vec::with_capacity(cnt)) };
+                for _ in 0..nfr { match (&mut acc, it.next().unwrap()?) { (Chan::I(v), Chan::I(x)) => { hs.push(h_i(H0, &x)); v.extend(x); } (Chan::F(v), Chan::F(x)) => { hs.push(h_f(H0, &x)); v.extend(x); } _ => unreachable!() } }
+                if fold(&hs) != ent[b].1 { return err(format!("checksum mismatch: segment {} branch {}", s, b)); } let _ = bi; chans.push(acc); }
+            if let Some(st) = &sst { for (b, br) in hdr.branches.iter().enumerate() { if br.kind != BR_SPATIAL { continue; }
+                let idx: Vec<usize> = st.series.iter().enumerate().filter(|(_, d)| d.channel == br.channel).map(|(i, _)| i).collect();
+                let lens: Vec<usize> = idx.iter().map(|&i| { let (a, z) = spatial::leaf_range(s as u64, seg, hdr.sample_rate, st.md_rate, st.series[i].len as usize); z - a }).collect();
+                let vals = spatial::decode_leaf(blobs[b].as_ref().unwrap(), &lens)?; let mut h = H0;
+                for (k, v) in idx.iter().zip(vals) { h = h_i(h, &v); svals[*k].extend(v); }
+                if fold(&[h]) != ent[b].1 { return err(format!("checksum mismatch: segment {} spatial leaf {}", s, b)); } } }
+            let clone = |c: &Chan| match c { Chan::I(v) => Chan::I(v.clone()), Chan::F(v) => Chan::F(v.clone()) };
+            let mut outs = Vec::new();
+            for sl in sel { match sl {
+                Sel::Root => { let (l, r) = root.as_ref().unwrap(); outs.push(clone(l)); outs.push(clone(r)); }
+                Sel::Ch(c) => { let b = self.branch_of_channel(*c).unwrap();
+                    if b == 0 { let (l, r) = root.as_ref().unwrap(); outs.push(clone(if *c == hdr.root_a { l } else { r })); }
+                    else { outs.push(clone(&chans[chb.iter().position(|&x| x == b).unwrap()])); } } } }
+            sink(st, &outs)?; samples += cnt as u64;
+        }
+        let spatial_json = match &sst { Some(st) if full => Some(spatial::rebuild(st, &svals)?), _ => None };
+        Ok(DecodeStats { bytes_read: self.bytes_read - b0, reads: self.reads - r0, secs: clock() - t0, samples, spatial_json })
+    }
+}
+fn dummy_header() -> Header { Header { sample_rate: 0, format: 0, profile: 1, channels: 0, frame_size: 1, frames_per_seg: 1, total_samples: 0, nseg: 0, root_mode: 0, root_a: 0, root_b: 0, root_pred: false, branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 } }
+
+/// Interleave decoded channels to little-endian PCM bytes (24-bit int or 32-bit float).
+pub fn interleave(chs: &[Chan], out: &mut Vec<u8>) {
+    if chs.is_empty() { return; }
+    let n = match &chs[0] { Chan::I(v) => v.len(), Chan::F(v) => v.len() };
+    for t in 0..n { for c in chs { match c { Chan::I(v) => { let x = v[t] as i32; out.extend_from_slice(&x.to_le_bytes()[0..3]); } Chan::F(v) => out.extend_from_slice(&v[t].to_le_bytes()) } } }
+}
+/// Decode a selection to a WAV file (or raw PCM when raw=true). Returns decode stats.
+pub fn decode_to_file(upa: &str, out: &str, sel: &[Sel], raw: bool, threads: usize) -> Result<DecodeStats> {
+    let mut u = UpaFile::open(upa)?;
+    let nout: usize = sel.iter().map(|s| if *s == Sel::Root { 2 } else { 1 }).sum();
+    let mut w: Box<dyn Write> = if out == "-" { Box::new(BufWriter::with_capacity(1 << 22, std::io::stdout())) } else { Box::new(BufWriter::with_capacity(1 << 22, File::create(out)?)) };
+    if !raw { let f = u.hdr.format == FMT_F32; wav::write_header(&mut *w, nout as u16, u.hdr.sample_rate, f, if f { 32 } else { 24 }, u.hdr.total_samples)?; }
+    let mut buf = Vec::new();
+    let st = u.decode(sel, threads, false, &mut |_, chs| { buf.clear(); interleave(chs, &mut buf); w.write_all(&buf)?; Ok(()) })?;
+    w.flush()?; Ok(st)
+}

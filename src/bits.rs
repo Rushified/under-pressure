@@ -1,0 +1,40 @@
+use crate::{err, Result, UpaError};
+pub struct BitWriter { buf: Vec<u8>, acc: u64, n: u32 }
+impl BitWriter {
+    pub fn new() -> Self { BitWriter { buf: Vec::new(), acc: 0, n: 0 } }
+    #[inline]
+    pub fn put(&mut self, v: u64, bits: u32) {
+        if bits == 0 { return; }
+        if bits > 32 { self.put(v & 0xffff_ffff, 32); self.put(v >> 32, bits - 32); return; }
+        let v = v & ((1u64 << bits) - 1);
+        self.acc |= v << self.n; self.n += bits;
+        while self.n >= 8 { self.buf.push(self.acc as u8); self.acc >>= 8; self.n -= 8; }
+    }
+    pub fn finish(mut self) -> Vec<u8> { if self.n > 0 { self.buf.push(self.acc as u8); } self.buf }
+}
+pub struct BitReader<'a> { d: &'a [u8], pos: usize, acc: u64, n: u32 }
+impl<'a> BitReader<'a> {
+    pub fn new(d: &'a [u8]) -> Self { BitReader { d, pos: 0, acc: 0, n: 0 } }
+    #[inline]
+    pub fn get(&mut self, bits: u32) -> Result<u64> {
+        if bits == 0 { return Ok(0); }
+        if bits > 32 { let lo = self.get(32)?; let hi = self.get(bits - 32)?; return Ok(lo | (hi << 32)); }
+        while self.n < bits {
+            let b = *self.d.get(self.pos).ok_or_else(|| UpaError("bitstream overrun".into()))?;
+            self.acc |= (b as u64) << self.n; self.n += 8; self.pos += 1;
+        }
+        let v = self.acc & ((1u64 << bits) - 1); self.acc >>= bits; self.n -= bits; Ok(v)
+    }
+}
+pub fn put_uv(out: &mut Vec<u8>, mut v: u64) { while v >= 0x80 { out.push((v as u8) | 0x80); v >>= 7; } out.push(v as u8); }
+pub fn get_uv(d: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut v = 0u64; let mut sh = 0;
+    loop {
+        let b = *d.get(*pos).ok_or_else(|| UpaError("varint eof".into()))?; *pos += 1;
+        v |= ((b & 0x7f) as u64) << sh; if b & 0x80 == 0 { return Ok(v); }
+        sh += 7; if sh > 63 { return err("varint overflow"); }
+    }
+}
+pub fn byte(d: &[u8], pos: &mut usize) -> Result<u8> { let b = *d.get(*pos).ok_or_else(|| UpaError("eof".into()))?; *pos += 1; Ok(b) }
+#[inline] pub fn zz(v: i64) -> u64 { (v.wrapping_shl(1) ^ (v >> 63)) as u64 }
+#[inline] pub fn unzz(u: u64) -> i64 { ((u >> 1) as i64) ^ -((u & 1) as i64) }

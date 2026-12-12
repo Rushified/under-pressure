@@ -1,0 +1,21 @@
+[package]
+name = "underpressure-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "WebAssembly decoder bindings for Under Pressure (.upa): zero dependencies, raw extern \"C\" exports for browser JS"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[dependencies]
+libunderpressure = { path = "..", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,89 @@
+//! rANS entropy coder (32-bit state, 12-bit probabilities, byte renormalisation) over a compact
+//! exponent/bucket alphabet of zigzagged residuals; bucket mantissas go out as exact raw bits.
+use crate::bits::*;
+use crate::{err, Result, UpaError};
+pub const NSYM: usize = 130;
+const SCALE_BITS: u32 = 12;
+const SCALE: u32 = 1 << SCALE_BITS;
+const RANS_L: u32 = 1 << 23;
+const QRAW: [u32; 16] = [0, 1, 2, 3, 5, 8, 13, 23, 38, 64, 108, 181, 304, 512, 861, 1448];
+
+#[inline] pub fn split(u: u64) -> (usize, u32, u64) {
+    if u < 8 { (u as usize, 0, 0) } else {
+        let k = 63 - u.leading_zeros(); let nb = k - 1;
+        ((8 + 2 * (k - 3) + ((u >> nb) & 1) as u32) as usize, nb, u & ((1u64 << nb) - 1))
+    }
+}
+#[inline] pub fn join(sym: usize, extra: u64) -> u64 {
+    if sym < 8 { sym as u64 } else { let k = ((sym - 8) / 2 + 3) as u32; let b = ((sym - 8) & 1) as u64; (1u64 << k) | (b << (k - 1)) | extra }
+}
+#[inline] pub fn nbits_of(sym: usize) -> u32 { if sym < 8 { 0 } else { ((sym - 8) / 2 + 3) as u32 - 1 } }
+
+fn normalize(qs: &[u8], lo: usize) -> Vec<u32> {
+    let mut f = vec![0u32; NSYM];
+    let total: u64 = qs.iter().map(|&q| QRAW[(q & 15) as usize] as u64).sum();
+    if total == 0 { return f; }
+    let mut sum = 0u32;
+    for (i, &q) in qs.iter().enumerate() {
+        let r = QRAW[(q & 15) as usize] as u64;
+        if r > 0 { let v = ((r * SCALE as u64) / total).max(1) as u32; f[lo + i] = v; sum += v; }
+    }
+    let argmax = |f: &Vec<u32>| { let mut mi = 0; for i in 0..NSYM { if f[i] > f[mi] { mi = i; } } mi };
+    while sum > SCALE { let mi = argmax(&f); f[mi] -= 1; sum -= 1; }
+    if sum < SCALE { let mi = argmax(&f); f[mi] += SCALE - sum; }
+    f
+}
+fn qcode(c: u64, maxc: u64) -> u8 {
+    if c == 0 { return 0; }
+    let t = ((c as f64) * 1448.0 / (maxc as f64)).ln();
+    let mut best = 1; let mut bd = f64::MAX;
+    for q in 1..16 { let d = ((QRAW[q] as f64).ln() - t).abs(); if d < bd { bd = d; best = q; } }
+    best as u8
+}
+/// Encode zigzagged values: [lo][hi][4-bit quantised freq per symbol][uvarint len][rANS bytes]; extras to bw.
+pub fn encode_symbols(us: &[u64], out: &mut Vec<u8>, bw: &mut BitWriter) {
+    let n = us.len(); if n == 0 { return; }
+    let mut syms = Vec::with_capacity(n); let mut cnt = [0u64; NSYM];
+    for &u in us { let (s, nb, ex) = split(u); syms.push(s as u8); cnt[s] += 1; bw.put(ex, nb); }
+    let lo = (0..NSYM).find(|&s| cnt[s] > 0).unwrap(); let hi = (0..NSYM).rev().find(|&s| cnt[s] > 0).unwrap();
+    let maxc = *cnt.iter().max().unwrap();
+    let qs: Vec<u8> = (lo..=hi).map(|s| qcode(cnt[s], maxc)).collect();
+    out.push(lo as u8); out.push(hi as u8);
+    for p in qs.chunks(2) { out.push(p[0] | (p.get(1).copied().unwrap_or(0) << 4)); }
+    let f = normalize(&qs, lo);
+    let mut c = [0u32; NSYM]; let mut acc = 0; for s in 0..NSYM { c[s] = acc; acc += f[s]; }
+    let mut buf: Vec<u8> = Vec::with_capacity(n);
+    let mut x: u32 = RANS_L;
+    for &s in syms.iter().rev() {
+        let fs = f[s as usize]; let xmax = ((RANS_L >> SCALE_BITS) << 8) * fs;
+        while x >= xmax { buf.push(x as u8); x >>= 8; }
+        x = ((x / fs) << SCALE_BITS) + (x % fs) + c[s as usize];
+    }
+    buf.push((x >> 24) as u8); buf.push((x >> 16) as u8); buf.push((x >> 8) as u8); buf.push(x as u8);
+    buf.reverse();
+    put_uv(out, buf.len() as u64); out.extend_from_slice(&buf);
+}
+pub fn decode_symbols(d: &[u8], pos: &mut usize, n: usize, out: &mut Vec<u8>) -> Result<()> {
+    if n == 0 { return Ok(()); }
+    let lo = byte(d, pos)? as usize; let hi = byte(d, pos)? as usize;
+    if hi >= NSYM || lo > hi { return err("bad symbol range"); }
+    let m = hi - lo + 1; let nbq = (m + 1) / 2;
+    if *pos + nbq > d.len() { return err("table eof"); }
+    let qs: Vec<u8> = (0..m).map(|i| { let b = d[*pos + i / 2]; if i % 2 == 0 { b & 15 } else { b >> 4 } }).collect();
+    *pos += nbq;
+    let f = normalize(&qs, lo);
+    if f.iter().sum::<u32>() != SCALE { return err("bad freq table"); }
+    let mut c = [0u32; NSYM]; let mut lut = vec![0u8; SCALE as usize]; let mut acc = 0u32;
+    for s in 0..NSYM { c[s] = acc; for k in acc..acc + f[s] { lut[k as usize] = s as u8; } acc += f[s]; }
+    let len = get_uv(d, pos)? as usize;
+    if *pos + len > d.len() || len < 4 { return err("rans eof"); }
+    let r = &d[*pos..*pos + len]; *pos += len;
+    let mut x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]); let mut p = 4;
+    for _ in 0..n {
+        let slot = x & (SCALE - 1); let s = lut[slot as usize] as usize;
+        x = f[s] * (x >> SCALE_BITS) + slot - c[s];
+        while x < RANS_L { let b = *r.get(p).ok_or_else(|| UpaError("rans overrun".into()))?; x = (x << 8) | b as u32; p += 1; }
+        out.push(s as u8);
+    }
+    Ok(())
+}
