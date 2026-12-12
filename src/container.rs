@@ -74,6 +74,13 @@ impl Header {
         for _ in 0..np { let n = r.s()?; let k = r.u16()? as usize; let mut l = Vec::new(); for _ in 0..k { l.push(r.u16()?); } presets.push((n, l)); }
         let spatial_off = r.u64()?; let spatial_len = r.u64()?;
         if frame_size == 0 || frames_per_seg == 0 { return err("bad frame size"); }
+        // v1.1 hardening: bound every size before anything is allocated from it
+        if frame_size > 1 << 20 || frames_per_seg > 1 << 16 || channels == 0 || channels > 4096 || branches.is_empty() || branches.len() > 8192 { return err("header limits"); }
+        if format != FMT_INT24 && format != FMT_F32 { return err("bad sample format"); }
+        if branches[0].kind != BR_ROOT { return err("first branch must be the stereo root"); }
+        for b in &branches { if b.kind > BR_SPATIAL || (b.kind != BR_ROOT && b.channel >= channels) { return err("bad branch"); } }
+        let seg = frame_size as u64 * frames_per_seg as u64;
+        if total_samples > 1 << 40 || nseg as u64 != (total_samples + seg - 1) / seg { return err("segment count mismatch"); }
         Ok(Header { sample_rate, format, profile, channels, frame_size, frames_per_seg, total_samples, nseg, root_mode, root_a, root_b, root_pred, branches, presets, spatial_off, spatial_len })
     }
 }
@@ -228,8 +235,9 @@ impl UpaFile {
         let mut u = UpaFile { f, hdr: Header::from_bytes(&[0u8; 0]).unwrap_or_else(|_| dummy_header()), file_len, index: vec![], bytes_read: 0, reads: 0 };
         let h12 = u.read_at(0, 12)?; if &h12[0..4] != MAGIC { return err("not a .upa file"); }
         let hl = u32::from_le_bytes(h12[8..12].try_into().unwrap()) as usize;
-        let rest = u.read_at(12, hl.saturating_sub(12))?; let mut hb = h12; hb.extend(rest);
+        if hl < 12 || hl as u64 > file_len { return err("bad header length"); } let rest = u.read_at(12, hl - 12)?; let mut hb = h12; hb.extend(rest);
         u.hdr = Header::from_bytes(&hb)?;
+        if (hl as u64).saturating_add(u.hdr.index_len() as u64) > file_len || hl > 1 << 24 { return err("index past end of file"); }
         let ib = u.read_at(hl as u64, u.hdr.index_len())?; let nb = u.hdr.branches.len(); let mut p = 0;
         for _ in 0..u.hdr.nseg { let off = u64::from_le_bytes(ib[p..p + 8].try_into().unwrap()); p += 8; let mut e = Vec::with_capacity(nb);
             for _ in 0..nb { e.push((u32::from_le_bytes(ib[p..p + 4].try_into().unwrap()), u32::from_le_bytes(ib[p + 4..p + 8].try_into().unwrap()))); p += 8; }

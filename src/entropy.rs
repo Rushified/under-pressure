@@ -95,20 +95,34 @@ pub fn decode_symbols(d: &[u8], pos: &mut usize, n: usize, out: &mut Vec<u8>) ->
 #[inline] fn ashift(a: u64, k: u32) -> u32 { let bl = 64 - (a >> 4).leading_zeros(); bl.saturating_sub(k) }
 pub fn adapt_split(us: &[u64], rate: u32, k: u32, a0: u64) -> (Vec<u64>, Vec<u32>) {
     let mut a = a0 << 4; let mut vs = Vec::with_capacity(us.len()); let mut ss = Vec::with_capacity(us.len());
-    for &u in us { let s = ashift(a, k); vs.push(u >> s); ss.push(s); a = a + (((u.min(1 << 40) << 4) as i64 - a as i64) >> rate) as u64; }
+    for &u in us { let s = ashift(a, k); vs.push(u >> s); ss.push(s); a = a.wrapping_add((((u.min(1 << 40) << 4) as i64).wrapping_sub(a as i64) >> rate) as u64); }
     (vs, ss)
 }
 pub fn adapt_cost(us: &[u64], rate: u32, k: u32, a0: u64) -> f64 {
-    let (vs, ss) = adapt_split(us, rate, k, a0); let n = vs.len() as f64; let mut cnt = [0u64; NSYM]; let mut raw = 0f64;
-    for (i, &v) in vs.iter().enumerate() { let (sy, nb, _) = split(v); cnt[sy] += 1; raw += (nb + ss[i]) as f64; }
+    let n = us.len() as f64; let mut cnt = [0u64; NSYM]; let mut rawb = 0u64; let mut a = a0 << 4;
+    for &u in us { let s = ashift(a, k); let (sy, nb, _) = split(u >> s); cnt[sy] += 1; rawb += (nb + s) as u64;
+        a = a.wrapping_add((((u.min(1 << 40) << 4) as i64).wrapping_sub(a as i64) >> rate) as u64); }
+    let raw = rawb as f64;
     let mut h = 0f64; let mut used = 0; for &c in cnt.iter() { if c > 0 { used += 1; h -= c as f64 * (c as f64 / n).log2(); } }
     h + raw + used as f64 * 4.0
 }
+/// UPA_FULL_ADAPT=1: exhaustive 9x8 (rate, headroom) search.
+pub static FULL_ADAPT_SEARCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn encode_symbols_adapt(us: &[u64], out: &mut Vec<u8>, bw: &mut BitWriter) {
     let n = us.len(); if n == 0 { return; }
     let mean = us.iter().map(|&u| u.min(1 << 40)).sum::<u64>() / n as u64;
     let mut best = (f64::MAX, 4u32, 3u32);
-    for r in 2u32..=10 { for k in 0u32..=7 { let c = adapt_cost(us, r, k, mean); if c < best.0 { best = (c, r, k); } } }
+    if FULL_ADAPT_SEARCH.load(std::sync::atomic::Ordering::Relaxed) {
+        for r in 2u32..=10 { for k in 0u32..=7 { let c = adapt_cost(us, r, k, mean); if c < best.0 { best = (c, r, k); } } }
+    } else {
+        // v1.1 coordinate descent over (rate, headroom): ~20 cost passes instead of 72
+        let mut memo = [[f64::NAN; 8]; 11];
+        let mut f = |r: u32, k: u32| -> f64 { let m = &mut memo[r as usize][k as usize]; if m.is_nan() { *m = adapt_cost(us, r, k, mean); } *m };
+        let mut k0 = 0; let mut bk = f64::MAX; for k in 0..=7 { let c = f(5, k); if c < bk { bk = c; k0 = k; } }
+        let mut r0 = 5; let mut br = bk; for r in 2..=10 { let c = f(r, k0); if c < br { br = c; r0 = r; } }
+        best = (br, r0, k0);
+        for k in k0.saturating_sub(1)..=(k0 + 1).min(7) { for r in r0.saturating_sub(1).max(2)..=(r0 + 1).min(10) { let c = f(r, k); if c < best.0 { best = (c, r, k); } } }
+    }
     let (_, r, k) = best;
     out.push((r | (k << 4)) as u8); put_uv(out, mean);
     let (vs, ss) = adapt_split(us, r, k, mean);
@@ -132,6 +146,6 @@ pub fn adapt_restore(syms: &[u8], r: u32, k: u32, a0: u64, br: &mut BitReader, o
     let mut a = a0 << 4;
     for &sy in syms { let sy = sy as usize; let ex = br.get(nbits_of(sy))?; let v = join(sy, ex); let s = ashift(a, k);
         if s > 40 { return err("adapt scale"); }
-        let u = (v << s) | br.get(s)?; out.push(u); a = a + (((u.min(1 << 40) << 4) as i64 - a as i64) >> r) as u64; }
+        let u = (v << s) | br.get(s)?; out.push(u); a = a.wrapping_add((((u.min(1 << 40) << 4) as i64).wrapping_sub(a as i64) >> r) as u64); }
     Ok(())
 }

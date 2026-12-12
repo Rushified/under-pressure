@@ -96,3 +96,11 @@ Only the byte ranges of the selected branches are read from disk. A C test lives
 ## License
 
 Apache License 2.0 (see `LICENSE`). The studio excerpt is from Kimiko Ishizaka's *The Open Well-Tempered Clavier* master tracks, released to the Public Domain. The orbit demo is original synthesized audio.
+
+## v1.1 refinements (branch v1.1-tuning, not yet released)
+
+- **Frame mode 6 - cascaded sign-sign LMS after LPC:** integer Q14 sign-sign LMS cascade on the LPC residual (6 presets, from 8 taps up to 256+32+4 taps), one preset byte of side info, chosen per frame only when it codes smaller.
+- **Frame mode 5 - cross-root FIR for Level 2 branches:** taps 0..K on the Level 1 Stereo Root (L and R), whitened by the branch's own LPC filter; predicts from the root only, never from sibling branches.
+- **Faster encoder:** LPC candidates ranked on a 1/8 subsample with exact cost on the top 4 (UPA_EXHAUSTIVE=1 restores the full search), plus a coordinate-descent adaptive-rANS parameter search.
+- **Hardened decoder:** header size limits checked before allocation, 6,000-input malformed-file fuzz test (tests/edge_fuzz.rs), and edge-case suite (silence, impulses, clipped, ultrasonic, 5 ms frames).
+- v1.1 decoders still read v1.0 (profile 0x01) files. Encoder switches: UPA_NO_LMS=1, UPA_NO_XFIR=1.

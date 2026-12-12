@@ -20,6 +20,10 @@ fn run() -> Result<()> {
         Some("encode") => {
             let mut o = EncodeOptions::default(); o.threads = th;
             if let Ok(v) = std::env::var("UPA_STEP") { underpressure::frame::STEP.store(v.parse().unwrap_or(4), std::sync::atomic::Ordering::Relaxed); }
+            { use std::sync::atomic::Ordering::Relaxed;
+              if std::env::var("UPA_EXHAUSTIVE").is_ok() { underpressure::frame::PRUNE.store(false, Relaxed); underpressure::entropy::FULL_ADAPT_SEARCH.store(true, Relaxed); }
+              if std::env::var("UPA_NO_XFIR").is_ok() { underpressure::frame::XFIR.store(false, Relaxed); }
+              if std::env::var("UPA_NO_LMS").is_ok() { underpressure::frame::LMS.store(false, Relaxed); } }
             if fl.get("level").map(|s| s.as_str()) == Some("max") { o.frame_ms = 16384.0 / 96.0; o.seg_frames = 6; }
             if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
             if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
