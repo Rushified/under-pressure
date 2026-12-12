@@ -65,7 +65,7 @@ impl Header {
         if r.take(4)? != MAGIC { return err("not a .upa file"); }
         let ver = r.u16()?; if ver != 1 { return err("unsupported .upa version"); } r.u16()?; r.u32()?;
         let sample_rate = r.u32()?; let format = r.u8()?; let profile = r.u8()?; let channels = r.u16()?;
-        if profile != crate::PROFILE_LPC_RANS { return err("unsupported codec profile"); }
+        if profile != crate::PROFILE_LPC_RANS && profile != crate::PROFILE_LPC_RANS_V11 { return err("unsupported codec profile"); }
         let frame_size = r.u32()?; let frames_per_seg = r.u32()?; let total_samples = r.u64()?; let nseg = r.u32()?;
         let root_mode = r.u8()?; let root_a = r.u16()?; let root_b = r.u16()?; let root_pred = r.u8()? != 0;
         let nb = r.u32()? as usize; let mut branches = Vec::new();
@@ -85,7 +85,7 @@ pub struct EncodeOptions { pub frame_ms: f64, pub seg_frames: u32, pub root: Roo
     pub spatial_json: Option<String>, pub max_seconds: Option<f64>, pub threads: usize, pub max_order: usize, pub presets: Vec<(String, Vec<u16>)> }
 impl Default for EncodeOptions {
     fn default() -> Self { EncodeOptions { frame_ms: 20.0, seg_frames: 50, root: RootMode::Downmix, root_pred: true, layout_az: None, spatial_json: None,
-        max_seconds: None, threads: crate::par::threads_default(), max_order: 12, presets: vec![] } }
+        max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![] } }
 }
 #[derive(Debug, Default, Clone)]
 pub struct EncodeStats { pub bytes: u64, pub pcm_bytes: u64, pub secs: f64, pub total_samples: u64, pub frame_size: u32, pub overhead_bytes: u64, pub spatial_static_bytes: u64, pub branch_bytes: Vec<(String, u64)>, pub downmix_master_gain: f64 }
@@ -158,7 +158,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         d.master = if peak > 0.0 { (8388607.0 * 0.98 / peak).min(1.0) } else { 1.0 };
     } }
     let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
-    let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_LPC_RANS, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
+    let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_LPC_RANS_V11, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
         total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, root_pred: o.root_pred && format == FMT_INT24, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
     let hb = hdr.to_bytes(); let il = hdr.index_len();
     let mut file = File::create(outp)?; file.write_all(&hb)?; file.write_all(&vec![0u8; il])?;

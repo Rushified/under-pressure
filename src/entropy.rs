@@ -87,3 +87,51 @@ pub fn decode_symbols(d: &[u8], pos: &mut usize, n: usize, out: &mut Vec<u8>) ->
     }
     Ok(())
 }
+
+/// v1.1 adaptive-scale coding: each zigzagged residual u is split as v = u >> s and s raw low bits, where the
+/// scale s follows a causal running mean of past |u| (reset every frame). The rANS table then models the
+/// stationary *shape* of the normalised residual while the scale tracks transients and decays sample by sample.
+/// Param byte: bits 0-3 = adaptation rate r (A += (u<<4 - A) >> r), bits 4-7 = headroom k (s = bitlen(A>>4) - k).
+#[inline] fn ashift(a: u64, k: u32) -> u32 { let bl = 64 - (a >> 4).leading_zeros(); bl.saturating_sub(k) }
+pub fn adapt_split(us: &[u64], rate: u32, k: u32, a0: u64) -> (Vec<u64>, Vec<u32>) {
+    let mut a = a0 << 4; let mut vs = Vec::with_capacity(us.len()); let mut ss = Vec::with_capacity(us.len());
+    for &u in us { let s = ashift(a, k); vs.push(u >> s); ss.push(s); a = a + (((u.min(1 << 40) << 4) as i64 - a as i64) >> rate) as u64; }
+    (vs, ss)
+}
+pub fn adapt_cost(us: &[u64], rate: u32, k: u32, a0: u64) -> f64 {
+    let (vs, ss) = adapt_split(us, rate, k, a0); let n = vs.len() as f64; let mut cnt = [0u64; NSYM]; let mut raw = 0f64;
+    for (i, &v) in vs.iter().enumerate() { let (sy, nb, _) = split(v); cnt[sy] += 1; raw += (nb + ss[i]) as f64; }
+    let mut h = 0f64; let mut used = 0; for &c in cnt.iter() { if c > 0 { used += 1; h -= c as f64 * (c as f64 / n).log2(); } }
+    h + raw + used as f64 * 4.0
+}
+pub fn encode_symbols_adapt(us: &[u64], out: &mut Vec<u8>, bw: &mut BitWriter) {
+    let n = us.len(); if n == 0 { return; }
+    let mean = us.iter().map(|&u| u.min(1 << 40)).sum::<u64>() / n as u64;
+    let mut best = (f64::MAX, 4u32, 3u32);
+    for r in 2u32..=10 { for k in 0u32..=7 { let c = adapt_cost(us, r, k, mean); if c < best.0 { best = (c, r, k); } } }
+    let (_, r, k) = best;
+    out.push((r | (k << 4)) as u8); put_uv(out, mean);
+    let (vs, ss) = adapt_split(us, r, k, mean);
+    // extras for v buckets and the s raw low bits are interleaved per sample in the bit stream
+    let mut tmp = BitWriter::new(); let _ = &mut tmp;
+    encode_symbols_shifted(&vs, us, &ss, out, bw);
+}
+fn encode_symbols_shifted(vs: &[u64], us: &[u64], ss: &[u32], out: &mut Vec<u8>, bw: &mut BitWriter) {
+    // identical table/rANS layout to encode_symbols, but the raw stream carries (bucket extra, low s bits) per sample
+    let mut dummy = BitWriter::new();
+    encode_symbols(vs, out, &mut dummy);
+    for i in 0..vs.len() { let (_, nb, ex) = split(vs[i]); bw.put(ex, nb); bw.put(us[i] & ((1u64 << ss[i]) - 1), ss[i]); }
+}
+pub fn decode_adapt(d: &[u8], pos: &mut usize, n: usize, syms: &mut Vec<u8>) -> Result<(u32, u32, u64)> {
+    if n == 0 { return Ok((0, 0, 0)); }
+    let p = byte(d, pos)? as u32; let r = p & 15; let k = p >> 4; if r == 0 || r > 12 || k > 15 { return err("bad adapt param"); }
+    let a0 = get_uv(d, pos)?; if a0 >= 1 << 40 { return err("bad adapt mean"); }
+    decode_symbols(d, pos, n, syms)?; Ok((r, k, a0))
+}
+pub fn adapt_restore(syms: &[u8], r: u32, k: u32, a0: u64, br: &mut BitReader, out: &mut Vec<u64>) -> Result<()> {
+    let mut a = a0 << 4;
+    for &sy in syms { let sy = sy as usize; let ex = br.get(nbits_of(sy))?; let v = join(sy, ex); let s = ashift(a, k);
+        if s > 40 { return err("adapt scale"); }
+        let u = (v << s) | br.get(s)?; out.push(u); a = a + (((u.min(1 << 40) << 4) as i64 - a as i64) >> r) as u64; }
+    Ok(())
+}

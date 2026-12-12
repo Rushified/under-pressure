@@ -1,4 +1,4 @@
-/* libunderpressure v0.1.0 - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
+/* libunderpressure v0.1.1 - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
 #ifndef UNDERPRESSURE_H
 #define UNDERPRESSURE_H
 #include <stdint.h>

@@ -19,6 +19,8 @@ fn run() -> Result<()> {
     match args.get(0).map(|s| s.as_str()) {
         Some("encode") => {
             let mut o = EncodeOptions::default(); o.threads = th;
+            if let Ok(v) = std::env::var("UPA_STEP") { underpressure::frame::STEP.store(v.parse().unwrap_or(4), std::sync::atomic::Ordering::Relaxed); }
+            if fl.get("level").map(|s| s.as_str()) == Some("max") { o.frame_ms = 16384.0 / 96.0; o.seg_frames = 6; }
             if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
             if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
             if let Some(v) = fl.get("max-order") { o.max_order = v.parse().map_err(|_| UpaError("max-order".into()))?; }
@@ -30,6 +32,9 @@ fn run() -> Result<()> {
             if let Some(v) = fl.get("preset") { for p in v.split(';') { if let Some((n, l)) = p.split_once('=') { let mut cs = vec![];
                 for t in l.split(',') { if let Some((a, b)) = t.split_once('-') { for c in a.parse::<u16>().unwrap()..=b.parse::<u16>().unwrap() { cs.push(c); } } else { cs.push(t.parse().unwrap()); } } o.presets.push((n.into(), cs)); } } }
             let st = encode_file(&pos[0], &pos[1], &o)?;
+            if underpressure::frame::stats_on() { use std::sync::atomic::Ordering::Relaxed; use underpressure::frame::*;
+                let n = ST_N.load(Relaxed) as f64; eprintln!("STATS samples={} bucket_ideal_bytes={:.0} geometric_ideal_bytes={:.0} coded_bytes={} bucket_bps={:.4} geo_bps={:.4} coded_bps={:.4}",
+                    n, ST_BUCKET.load(Relaxed) as f64 / 8000.0, ST_GEO.load(Relaxed) as f64 / 8000.0, st.bytes, ST_BUCKET.load(Relaxed) as f64 / 1000.0 / n, ST_GEO.load(Relaxed) as f64 / 1000.0 / n, st.bytes as f64 * 8.0 / n); }
             let br: Vec<String> = st.branch_bytes.iter().map(|(n, b)| format!("{{\"name\":\"{}\",\"bytes\":{}}}", n, b)).collect();
             println!("{{\"bytes\":{},\"pcm_bytes\":{},\"pct\":{:.4},\"encode_s\":{:.3},\"samples\":{},\"frame_size\":{},\"header_index_bytes\":{},\"spatial_static_bytes\":{},\"downmix_gain\":{:.6},\"branches\":[{}]}}",
                 st.bytes, st.pcm_bytes, 100.0 * st.bytes as f64 / st.pcm_bytes as f64, st.secs, st.total_samples, st.frame_size, st.overhead_bytes, st.spatial_static_bytes, st.downmix_master_gain, br.join(","));

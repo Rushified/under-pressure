@@ -19,7 +19,17 @@ pub fn analyze(x: &[i64], window: &[f64], max_order: usize) -> Analysis {
     Analysis { est: best.0, order: best.1, coefs: if best.1 > 0 { lpcs[best.1 - 1].clone() } else { vec![] } }
 }
 
-pub fn encode_body(x: &[i64], root: Option<[&[i64]; 2]>, window: &[f64], max_order: usize, out: &mut Vec<u8>, bw: &mut BitWriter) {
+pub fn encode_body(x: &[i64], root: Option<[&[i64]; 2]>, window: &[f64], max_order: usize, out: &mut Vec<u8>, bw: &mut BitWriter) { encode_body_v(x, root, window, max_order, out, bw, 0) }
+/// Chosen predictor for one frame: root selector/gain, quantised LPC and the zigzagged residual.
+pub struct Pred { pub sel: u8, pub cc: i64, pub co: Vec<i32>, pub sh: u32, pub us: Vec<u64> }
+/// Residual bit-cost estimate on every step-th sample (full history is still used), for fast candidate ranking.
+fn cost_sub(x: &[i64], c: &[i32], sh: u32, step: usize) -> u64 {
+    let p = c.len(); let mut t = 0u64; let mut i = p;
+    while i < x.len() { let h = &x[i - p..i]; let mut s = 0i64; for j in 0..p { s += c[j] as i64 * h[p - 1 - j]; }
+        t += (64 - zz(x[i] - (s >> sh)).leading_zeros()) as u64; i += step; }
+    t * step as u64
+}
+pub fn choose(x: &[i64], root: Option<[&[i64]; 2]>, window: &[f64], max_order: usize) -> Pred {
     let n = x.len();
     let mut sel = 0u8; let mut cc = 0i64; let mut esig: Option<Vec<i64>> = None; let mut an = analyze(x, window, max_order);
     if let Some(rt) = root {
@@ -37,30 +47,64 @@ pub fn encode_body(x: &[i64], root: Option<[&[i64]; 2]>, window: &[f64], max_ord
     let sig: &[i64] = match &esig { Some(v) => v, None => x };
     let mut cands: Vec<(Vec<i32>, u32)> = vec![(vec![], 0), (vec![1], 0), (vec![2, -1], 0), (vec![3, -3, 1], 0), (vec![4, -6, 4, -1], 0)];
     if an.order > 0 { cands.push(quantize(&an.coefs, 15)); }
-    let mut res = Vec::with_capacity(n); let mut bres = Vec::new(); let mut bcost = u64::MAX; let mut bi = 0;
+    if max_order > 12 { search_lpc(sig, max_order, &mut cands); }
+    let step = if cands.len() > 8 && n >= 512 { STEP.load(std::sync::atomic::Ordering::Relaxed) } else { 1 };
+    let mut bcost = u64::MAX; let mut bi = 0;
     for (ci, (co, sh)) in cands.iter().enumerate() {
-        residual(sig, co, *sh, &mut res);
-        let cost = cost_est(&res) + co.len() as u64 * 16;
-        if cost < bcost { bcost = cost; bi = ci; std::mem::swap(&mut res, &mut bres); }
+        let cost = if step == 1 { let mut res = Vec::with_capacity(n); residual(sig, co, *sh, &mut res); cost_est(&res) } else { cost_sub(sig, co, *sh, step) } + co.len() as u64 * 16;
+        if cost < bcost { bcost = cost; bi = ci; }
     }
-    out.push(sel); if sel > 0 { put_uv(out, zz(cc)); }
-    let (co, sh) = &cands[bi];
-    out.push(co.len() as u8);
-    if !co.is_empty() { out.push(*sh as u8); for &v in co { put_uv(out, zz(v as i64)); } }
-    let us: Vec<u64> = bres.iter().map(|&r| zz(r)).collect();
-    encode_symbols(&us, out, bw);
+    let (co, sh) = cands.swap_remove(bi);
+    let mut res = Vec::with_capacity(n); residual(sig, &co, sh, &mut res);
+    let us: Vec<u64> = res.iter().map(|&r| zz(r)).collect();
+    if stats_on() { residual_stats(&us); }
+    Pred { sel, cc, co, sh, us }
+}
+/// Diagnostics (UPA_STATS=1): per-frame order-0 bounds of the chosen residual, in millibits.
+pub static ST_BUCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_GEO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn stats_on() -> bool { static O: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *O.get_or_init(|| std::env::var("UPA_STATS").is_ok()) }
+fn residual_stats(us: &[u64]) {
+    use std::sync::atomic::Ordering::Relaxed; let n = us.len(); if n == 0 { return; }
+    let mut cnt = [0u64; NSYM]; let mut xb = 0f64; let mut sum = 0f64;
+    for &u in us { let (s, nb, _) = split(u); cnt[s] += 1; xb += nb as f64; sum += u as f64; }
+    let mut h = 0f64; for &c in cnt.iter() { if c > 0 { h -= c as f64 * (c as f64 / n as f64).log2(); } }
+    let m = sum / n as f64; let g = if m > 0.0 { let th = m / (1.0 + m); -(n as f64) * (1.0 - th).log2() - sum * th.log2() } else { 0.0 };
+    ST_BUCKET.fetch_add(((h + xb) * 1000.0) as u64, Relaxed); ST_GEO.fetch_add((g * 1000.0) as u64, Relaxed); ST_N.fetch_add(n as u64, Relaxed);
+}
+/// Candidate-ranking subsample step for the v1.1 LPC search (1 = exact).
+pub static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// v: 0 = v1 body (varint coefs, static rANS), 1 = v1.1 packed coefs + static rANS, 2 = v1.1 packed coefs + adaptive-scale rANS.
+pub fn write_pred(p: &Pred, out: &mut Vec<u8>, bw: &mut BitWriter, v: u8) {
+    out.push(p.sel); if p.sel > 0 { put_uv(out, zz(p.cc)); }
+    let co = &p.co; out.push(co.len() as u8);
+    if !co.is_empty() { out.push(p.sh as u8);
+        if v == 0 { for &c in co { put_uv(out, zz(c as i64)); } }
+        else { let w = co.iter().map(|&c| 64 - zz(c as i64).leading_zeros()).max().unwrap_or(0); out.push(w as u8);
+            let mut cw = BitWriter::new(); for &c in co { cw.put(zz(c as i64), w); } out.extend(cw.finish()); } }
+    if v == 2 { encode_symbols_adapt(&p.us, out, bw); } else { encode_symbols(&p.us, out, bw); }
+}
+pub fn encode_body_v(x: &[i64], root: Option<[&[i64]; 2]>, window: &[f64], max_order: usize, out: &mut Vec<u8>, bw: &mut BitWriter, v: u8) {
+    write_pred(&choose(x, root, window, max_order), out, bw, v)
 }
 
-pub fn decode_body<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64]; 2]>) -> Result<(Vec<i64>, BitReader<'a>)> {
+pub fn decode_body<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64]; 2]>) -> Result<(Vec<i64>, BitReader<'a>)> { decode_body_v(d, pos, n, root, 0) }
+pub fn decode_body_v<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64]; 2]>, v: u8) -> Result<(Vec<i64>, BitReader<'a>)> {
     let sel = byte(d, pos)?; if sel > 2 { return err("bad root selector"); }
     let c = if sel > 0 { unzz(get_uv(d, pos)?) } else { 0 };
     let order = byte(d, pos)? as usize; if order > 32 { return err("bad order"); }
     let mut co = Vec::new(); let mut sh = 0;
-    if order > 0 { sh = byte(d, pos)? as u32; if sh > 30 { return err("bad shift"); } for _ in 0..order { co.push(unzz(get_uv(d, pos)?) as i32); } }
-    let mut syms = Vec::with_capacity(n); decode_symbols(d, pos, n, &mut syms)?;
-    let mut br = BitReader::new(&d[*pos..]);
-    let mut res = Vec::with_capacity(n);
-    for &s in &syms { let s = s as usize; let ex = br.get(nbits_of(s))?; res.push(unzz(join(s, ex))); }
+    if order > 0 { sh = byte(d, pos)? as u32; if sh > 30 { return err("bad shift"); } 
+        if v == 0 { for _ in 0..order { co.push(unzz(get_uv(d, pos)?) as i32); } }
+        else { let w = byte(d, pos)? as u32; if w > 33 { return err("bad coef width"); } let nb = (w as usize * order + 7) / 8;
+            if *pos + nb > d.len() { return err("coef eof"); } let mut cr = BitReader::new(&d[*pos..*pos + nb]);
+            for _ in 0..order { co.push(unzz(cr.get(w)?) as i32); } *pos += nb; } }
+    let mut syms = Vec::with_capacity(n); let mut res = Vec::with_capacity(n); let mut br;
+    if v == 2 { let (r, k, a0) = decode_adapt(d, pos, n, &mut syms)?; br = BitReader::new(&d[*pos..]);
+        let mut us = Vec::with_capacity(n); adapt_restore(&syms, r, k, a0, &mut br, &mut us)?; res.extend(us.into_iter().map(unzz)); }
+    else { decode_symbols(d, pos, n, &mut syms)?; br = BitReader::new(&d[*pos..]);
+        for &s in &syms { let s = s as usize; let ex = br.get(nbits_of(s))?; res.push(unzz(join(s, ex))); } }
     let mut x = Vec::with_capacity(n); restore(&res, &co, sh, &mut x);
     if sel > 0 {
         let rt = root.ok_or_else(|| UpaError("frame needs root".into()))?; let r = rt[(sel - 1) as usize];
@@ -72,8 +116,12 @@ pub fn decode_body<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i
 
 pub fn encode_int_frame(x: &[i64], root: Option<[&[i64]; 2]>, window: &[f64], max_order: usize) -> Vec<u8> {
     if x.iter().all(|&v| v == 0) { return vec![0]; }
-    let mut out = vec![2u8]; let mut bw = BitWriter::new();
-    encode_body(x, root, window, max_order, &mut out, &mut bw); out.extend(bw.finish());
+    let mut best: Vec<u8> = Vec::new();
+    let pr = choose(x, root, window, max_order);
+    for v in [1u8, 2] { let mut o = vec![v + 2]; let mut bw = BitWriter::new();
+        write_pred(&pr, &mut o, &mut bw, v); o.extend(bw.finish());
+        if best.is_empty() || o.len() < best.len() { best = o; } }
+    let out = best;
     let verb = 1 + 4 * x.len();
     if out.len() >= verb { let mut o = Vec::with_capacity(verb); o.push(1); for &v in x { o.extend_from_slice(&(v as i32).to_le_bytes()); } return o; }
     out
@@ -82,7 +130,7 @@ pub fn decode_int_frame(d: &[u8], n: usize, root: Option<[&[i64]; 2]>) -> Result
     match d.first() {
         Some(0) => Ok(vec![0; n]),
         Some(1) => { if d.len() != 1 + 4 * n { return err("verbatim len"); } Ok((0..n).map(|i| i32::from_le_bytes(d[1 + 4 * i..5 + 4 * i].try_into().unwrap()) as i64).collect()) }
-        Some(2) => { let mut pos = 1; Ok(decode_body(d, &mut pos, n, root)?.0) }
+        Some(m @ 2..=4) => { let mut pos = 1; Ok(decode_body_v(d, &mut pos, n, root, *m - 2)?.0) }
         _ => err("bad int frame mode"),
     }
 }
@@ -98,24 +146,27 @@ pub fn encode_float_frame(x: &[u32], window: &[f64], max_order: usize) -> Vec<u8
     if emax == 0 { return verbatim(); }
     let mut v = Vec::with_capacity(n);
     for &b in x { let e = (b >> 23) & 0xff; if e == 0 { v.push(0); continue; } let d = emax - e; let m = (b & 0x7fffff) | 0x800000; let i = if d >= 24 { 0 } else { (m >> d) as i64 }; v.push(if b >> 31 == 1 { -i } else { i }); }
-    let mut out = vec![2u8, emax as u8]; let mut bw = BitWriter::new();
-    encode_body(&v, None, window, max_order, &mut out, &mut bw);
+    let mut best: Vec<u8> = Vec::new();
+    let pr = choose(&v, None, window, max_order);
+    for vv in [1u8, 2] { let mut out = vec![vv + 2, emax as u8]; let mut bw = BitWriter::new();
+    write_pred(&pr, &mut out, &mut bw, vv);
     for (k, &b) in x.iter().enumerate() {
         if v[k] == 0 { if b == 0 { bw.put(0, 1); } else { bw.put(1, 1); bw.put(b as u64, 32); } }
         else { let e = (b >> 23) & 0xff; let d = emax - e; let m = (b & 0x7fffff) | 0x800000; bw.put((m & ((1u32 << d) - 1)) as u64, d); }
     }
     out.extend(bw.finish());
-    if out.len() >= 1 + 4 * n { return verbatim(); }
-    out
+    if best.is_empty() || out.len() < best.len() { best = out; } }
+    if best.len() >= 1 + 4 * n { return verbatim(); }
+    best
 }
 pub fn decode_float_frame(d: &[u8], n: usize) -> Result<Vec<u32>> {
     match d.first() {
         Some(0) => Ok(vec![0; n]),
         Some(1) => { if d.len() != 1 + 4 * n { return err("verbatim len"); } Ok((0..n).map(|i| u32::from_le_bytes(d[1 + 4 * i..5 + 4 * i].try_into().unwrap())).collect()) }
-        Some(2) => {
+        Some(m @ 2..=4) => {
             if d.len() < 2 { return err("float frame"); }
             let emax = d[1] as u32; let mut pos = 2;
-            let (v, mut br) = decode_body(d, &mut pos, n, None)?;
+            let (v, mut br) = decode_body_v(d, &mut pos, n, None, *m - 2)?;
             let mut out = Vec::with_capacity(n);
             for &vi in &v {
                 if vi == 0 { let fl = br.get(1)?; out.push(if fl == 1 { br.get(32)? as u32 } else { 0 }); }
@@ -163,3 +214,21 @@ pub fn decode_root_int(d: &[u8], n: usize) -> Result<(Vec<i64>, Vec<i64>)> {
 }
 pub fn encode_root_float(l: &[u32], r: &[u32], window: &[f64], mo: usize) -> Vec<u8> { pack2(0, encode_float_frame(l, window, mo), encode_float_frame(r, window, mo)) }
 pub fn decode_root_float(d: &[u8], n: usize) -> Result<(Vec<u32>, Vec<u32>)> { let (_, a, b) = unpack2(d)?; Ok((decode_float_frame(a, n)?, decode_float_frame(b, n)?)) }
+
+/// v1.1 exhaustive search: several analysis windows x a ladder of orders x two precisions, scored by exact residual cost.
+pub fn windows(n: usize) -> Vec<Vec<f64>> {
+    use std::f64::consts::PI; let nf = (n.max(2) - 1) as f64;
+    let tk = |p: f64| -> Vec<f64> { let np = p * nf / 2.0; (0..n).map(|i| { let i = i as f64; let j = nf - i;
+        if np <= 0.0 { 1.0 } else if i < np { 0.5 * (1.0 - (PI * i / np).cos()) } else if j < np { 0.5 * (1.0 - (PI * j / np).cos()) } else { 1.0 } }).collect() };
+    vec![tk(0.5), tk(0.1), tk(1.0), (0..n).map(|i| { let t = 2.0 * i as f64 / nf - 1.0; 1.0 - t * t }).collect()]
+}
+pub fn search_lpc(x: &[i64], max_order: usize, cands: &mut Vec<(Vec<i32>, u32)>) {
+    let n = x.len(); if n < 64 { return; }
+    let ws = windows(n); let maxo = max_order.min(n / 4);
+    for w in &ws {
+        let wx: Vec<f64> = (0..n).map(|i| x[i] as f64 * w[i]).collect();
+        let r = crate::lpc::autocorr(&wx, maxo); if r[0] <= 0.0 { continue; }
+        let (lpcs, _) = crate::lpc::levinson(&r, maxo);
+        for &o in &[4usize, 8, 12, 16, 20, 24, 32] { if o <= lpcs.len() { for &pr in &[13u32, 15] { cands.push(quantize(&lpcs[o - 1], pr)); } } }
+    }
+}

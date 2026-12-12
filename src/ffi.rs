@@ -7,7 +7,7 @@ fn set_err(m: &str) { LAST.with(|l| *l.borrow_mut() = CString::new(m.replace('\0
 unsafe fn cs<'a>(p: *const c_char) -> Option<&'a str> { if p.is_null() { None } else { CStr::from_ptr(p).to_str().ok() } }
 pub struct UpaReader { file: String, inner: UpaFile }
 
-#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"0.1.0\0".as_ptr() as *const c_char }
+#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"0.1.1\0".as_ptr() as *const c_char }
 #[no_mangle] pub extern "C" fn upa_last_error() -> *const c_char { LAST.with(|l| l.borrow().as_ptr()) }
 /// root_a/root_b < 0 selects the stereo downmix root; otherwise the pair of master channels is the root.
 #[no_mangle] pub unsafe extern "C" fn upa_encode_file(in_wav: *const c_char, out_upa: *const c_char, spatial_json: *const c_char, frame_ms: f64, root_a: i32, root_b: i32) -> i32 {
