@@ -32,7 +32,12 @@ void *calloc(size_t a, size_t b) { if (g_rt) g_rt_allocs++; return __libc_calloc
 void *realloc(void *p, size_t n) { if (g_rt) g_rt_allocs++; return __libc_realloc(p, n); }
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+#ifdef __APPLE__
+/* macOS has no clock_nanosleep: sleep the remaining time relative to now_ns() (same monotonic clock). */
+static void sleep_until(uint64_t ns) { uint64_t n = now_ns(); if (ns <= n) return; uint64_t d = ns - n; struct timespec t = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) }; nanosleep(&t, NULL); }
+#else
 static void sleep_until(uint64_t ns) { struct timespec t = { (time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull) }; clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL); }
+#endif
 
 /* ---- host ---- */
 static const void *h_ext(const clap_host_t *h, const char *id) { (void)h; (void)id; return NULL; }

@@ -1,5 +1,6 @@
 # Builds prebuilt upa CLI binaries + the CLAP plugin and attaches them to a GitHub Release.
 # Trigger: push a tag v* (e.g. v1.2.1), or run manually (workflow_dispatch) with an existing tag name.
+# Manual runs may build from another ref (input 'ref', e.g. main) while still naming/uploading the assets for 'tag'.
 name: Release
 
 on:
@@ -10,6 +11,10 @@ on:
       tag:
         description: "Existing tag to build and publish (e.g. v1.2.1)"
         required: true
+      ref:
+        description: "Optional git ref to build (default: the tag itself). Use e.g. main to pick up build-script fixes made after the tag."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -17,6 +22,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  SRC_REF: ${{ github.event.inputs.ref || github.event.inputs.tag || github.ref_name }}
 
 jobs:
   cli:
@@ -33,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SRC_REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -68,7 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SRC_REF }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Build CLAP plugin + host harness
         run: make -C integrations/daw-plugins CFLAGS="-O2"
