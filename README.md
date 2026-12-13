@@ -113,8 +113,8 @@ Frame mode 7 replaces mode 6 in the encoder: the same cascaded sign-sign LMS, re
 |---|---|---|
 | `--level max` size | 162,455,381 B (26.92%) | **162,110,408 B (26.86%)** |
 | `--level max` encode / decode | 51.6 s / 15.9 s | **28.3 s / 6.2 s** |
-| default 20 ms size | 178,393,829 B (29.56%) | 178,452,660 B (29.57%) |
-| default encode / decode | 26.6 s / 3.1 s | **17.6 s / 3.0 s** |
+| default 20 ms size | 178,393,829 B (29.56%) | **178,036,302 B (29.50%)** |
+| default encode / decode | 26.6 s / 3.1 s | 24.3 s / 4.1 s (long LMS cascades now also run on 20 ms frames) |
 | WASM L1+L2 decode, 9.5 s clip, max | 4,869 ms (2.0x RT) | **1,804 ms (5.3x RT)** |
 
 The wasm module is built with `+simd128` (`wasm/.cargo/config.toml`). Without SIMD the 1024-tap preset decodes slower than real time (7.9 s for the 9.5 s clip).
