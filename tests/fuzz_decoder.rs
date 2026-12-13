@@ -11,11 +11,13 @@ use underpressure::*;
 struct Rng(u64);
 impl Rng { fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 } fn below(&mut self, n: usize) -> usize { if n == 0 { 0 } else { (self.next() % n as u64) as usize } } }
 fn tmp(n: &str) -> String { let d = std::env::temp_dir().join("upa_tests_fuzz"); std::fs::create_dir_all(&d).unwrap(); d.join(n).to_string_lossy().into_owned() }
-fn write_wav(path: &str, nch: u16, sr: u32, float: bool, n: usize, seed: u64) {
+fn write_wav(path: &str, nch: u16, sr: u32, float: bool, n: usize, seed: u64) { write_wav_b(path, nch, sr, float, if float { 32 } else { 24 }, n, seed) }
+/// bits: 16 = native 16-bit, 24, 32 = float, 1624 = 16-bit content padded into 24-bit
+fn write_wav_b(path: &str, nch: u16, sr: u32, float: bool, bits: u16, n: usize, seed: u64) {
     let mut r = Rng(seed); let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-    wav::write_header(&mut f, nch, sr, float, if float { 32 } else { 24 }, n as u64).unwrap();
+    wav::write_header(&mut f, nch, sr, float, if bits == 1624 { 24 } else { bits }, n as u64).unwrap();
     for t in 0..n { for c in 0..nch as usize { let s = (t as f64 * 0.01 * (c + 1) as f64).sin() * 0.3 + ((r.next() % 2001) as f64 - 1000.0) * 1e-5;
-        if float { f.write_all(&(s as f32).to_le_bytes()).unwrap(); } else { f.write_all(&(((s * 8e6) as i32) as u32).to_le_bytes()[0..3]).unwrap(); } } }
+        if float { f.write_all(&(s as f32).to_le_bytes()).unwrap(); } else if bits == 16 { f.write_all(&((s * 31000.0) as i16).to_le_bytes()).unwrap(); } else if bits == 1624 { f.write_all(&((((s * 31000.0) as i32) << 8) as u32).to_le_bytes()[0..3]).unwrap(); } else { f.write_all(&(((s * 8e6) as i32) as u32).to_le_bytes()[0..3]).unwrap(); } } }
 }
 fn seeds() -> Vec<Vec<u8>> {
     let mut v = vec![];
@@ -30,6 +32,11 @@ fn seeds() -> Vec<Vec<u8>> {
     for t in 0..60 { if t > 0 { j.push(','); } j.push_str(&spatial::fmt_num(t * 30, 2, 1)); } j.push_str("]}]}");
     let jp = tmp("sp.json"); std::fs::write(&jp, &j).unwrap();
     enc("spatial", 4, false, &|o| { o.spatial_json = Some(jp.clone()); });
+    // v1.2 seeds: native 16-bit stereo, 16-bit mono root, 16-in-24 5.1 (wasted-LSB frames + downmix root)
+    for (name, nch, bits) in [("s16", 2u16, 16u16), ("m16", 1, 16), ("p6", 6, 1624)] {
+        let w = tmp(&format!("{}.wav", name)); let p = tmp(&format!("{}.upa", name)); write_wav_b(&w, nch, 44100, false, bits, 44100 + 3000, nch as u64 * 5 + 3);
+        let mut o = EncodeOptions::default(); o.threads = 2; encode_file(&w, &p, &o).unwrap(); v.push(std::fs::read(&p).unwrap());
+    }
     v
 }
 fn mutate(r: &mut Rng, seed: &[u8], kind: usize) -> Vec<u8> {
