@@ -73,7 +73,10 @@ pub fn parse_static(b: &[u8]) -> Result<SpatialStatic> {
     let md_rate = u64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap());
     let tl = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
     let template = String::from_utf8(take(&mut p, tl)?.to_vec()).map_err(|_| UpaError("template utf8".into()))?;
-    let ns = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize; let mut series = Vec::with_capacity(ns);
+    let ns = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
+    // fuzz fix: each series descriptor is >= 14 bytes, so bound the count by the remaining blob before allocating
+    if ns > (b.len().saturating_sub(p)) / 14 { return err("spatial series count past end of blob"); }
+    let mut series = Vec::with_capacity(ns);
     for _ in 0..ns {
         let obj = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()); let channel = u16::from_le_bytes(take(&mut p, 2)?.try_into().unwrap());
         let dz = take(&mut p, 2)?; let (decimals, style) = (dz[0], dz[1]); let len = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap());
@@ -83,9 +86,10 @@ pub fn parse_static(b: &[u8]) -> Result<SpatialStatic> {
     Ok(SpatialStatic { template, md_rate, series, exact_text })
 }
 pub fn leaf_range(seg: u64, seg_samples: u64, sr: u32, md_rate: u64, len: usize) -> (usize, usize) {
-    let a = (seg as u128 * seg_samples as u128 * md_rate as u128 / sr as u128) as usize;
-    let b = ((seg + 1) as u128 * seg_samples as u128 * md_rate as u128 / sr as u128) as usize;
-    (a.min(len), b.min(len))
+    let sr = sr.max(1) as u128; // fuzz fix: a corrupt header with sample_rate 0 must not divide by zero
+    let a = (seg as u128 * seg_samples as u128 * md_rate as u128 / sr).min(len as u128) as usize;
+    let b = ((seg + 1) as u128 * seg_samples as u128 * md_rate as u128 / sr).min(len as u128) as usize;
+    (a, b)
 }
 pub fn encode_leaf(vals: &[&[i64]]) -> Vec<u8> {
     let mut us = Vec::new();
@@ -94,7 +98,9 @@ pub fn encode_leaf(vals: &[&[i64]]) -> Vec<u8> {
     let mut out = Vec::new(); let mut bw = BitWriter::new(); encode_symbols(&us, &mut out, &mut bw); out.extend(bw.finish()); out
 }
 pub fn decode_leaf(b: &[u8], lens: &[usize]) -> Result<Vec<Vec<i64>>> {
-    let total: usize = lens.iter().sum();
+    let total: usize = lens.iter().fold(0usize, |t, &l| t.saturating_add(l));
+    // fuzz fix: a corrupt md_rate / series length must not request an unbounded symbol buffer
+    if total > 1 << 26 { return err("spatial leaf too long"); }
     if total == 0 { return Ok(lens.iter().map(|_| vec![]).collect()); }
     let mut pos = 0; let mut syms = Vec::with_capacity(total); decode_symbols(b, &mut pos, total, &mut syms)?;
     let mut br = BitReader::new(&b[pos..]); let mut k = 0; let mut out = Vec::new();

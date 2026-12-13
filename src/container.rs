@@ -77,6 +77,7 @@ impl Header {
         // v1.1 hardening: bound every size before anything is allocated from it
         if frame_size > 1 << 20 || frames_per_seg > 1 << 16 || channels == 0 || channels > 4096 || branches.is_empty() || branches.len() > 8192 { return err("header limits"); }
         if format != FMT_INT24 && format != FMT_F32 { return err("bad sample format"); }
+        if sample_rate == 0 || sample_rate > 16_000_000 { return err("bad sample rate"); }
         if branches[0].kind != BR_ROOT { return err("first branch must be the stereo root"); }
         for b in &branches { if b.kind > BR_SPATIAL || (b.kind != BR_ROOT && b.channel >= channels) { return err("bad branch"); } }
         let seg = frame_size as u64 * frames_per_seg as u64;
@@ -376,6 +377,8 @@ impl UpaFile {
         Ok(u)
     }
     fn read_at(&mut self, off: u64, len: usize) -> Result<Vec<u8>> {
+        // fuzz fix: never allocate a read buffer for a range a corrupt header/index points past the end of the file
+        if self.file_len != u64::MAX && !matches!(self.f, Src::Pkt(_)) && off.checked_add(len as u64).map_or(true, |e| e > self.file_len) { return err("read past end of .upa"); }
         let b = match &mut self.f {
             Src::F(f) => { f.seek(SeekFrom::Start(off))?; let mut b = vec![0u8; len]; f.read_exact(&mut b)?; b }
             Src::M(m) | Src::Pkt(m) => { let a = off as usize; if a.checked_add(len).map_or(true, |e| e > m.len()) { return err("read past end of .upa"); } m[a..a + len].to_vec() }
