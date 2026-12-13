@@ -94,6 +94,8 @@ impl Segment {
 pub struct UpaStream<S: RangeSource> {
     src: S, hdr: Header, header_len: u64, index: Vec<(u64, Vec<(u32, u32)>)>,
     bytes_read: u64, reads: u64, threads: usize,
+    /// Last Level 1 root decoded (segment, L, R): reused by the next full decode of that segment (stepped starts).
+    root_cache: Option<(u32, Chan, Chan)>,
 }
 
 impl UpaStream<FileSource> {
@@ -104,7 +106,7 @@ impl<S: RangeSource> UpaStream<S> {
     /// Reads the header and the tree index (two small range reads).
     pub fn new(src: S) -> Result<Self> {
         let size = src.size();
-        let mut s = UpaStream { src, hdr: Header::from_bytes(&[]).unwrap_or_else(|_| placeholder()), header_len: 0, index: vec![], bytes_read: 0, reads: 0, threads: 1 };
+        let mut s = UpaStream { src, hdr: Header::from_bytes(&[]).unwrap_or_else(|_| placeholder()), header_len: 0, index: vec![], bytes_read: 0, reads: 0, threads: underpressure::par::threads_default(), root_cache: None };
         let h12 = s.rd(0, 12)?; if &h12[0..4] != underpressure::MAGIC { return err("not a .upa file"); }
         let hl = u32::from_le_bytes(h12[8..12].try_into().unwrap()) as u64;
         if hl < 12 || hl > size || hl > 1 << 24 { return err("bad header length"); }
@@ -127,8 +129,11 @@ impl<S: RangeSource> UpaStream<S> {
         self.src.read_at(off, &mut b).map_err(|e| Error(format!("read {}+{}: {}", off, len, e)))?;
         self.bytes_read += len as u64; self.reads += 1; Ok(b)
     }
-    /// Worker threads the codec may use inside one segment (default 1; use more for offline export).
-    pub fn set_threads(&mut self, n: usize) { self.threads = n.max(1); }
+    /// Worker threads the codec may use inside one segment. Default (and n = 0): all cores
+    /// (std::thread::available_parallelism); always 1 on wasm32. Level 2 channel chains of a segment decode in parallel,
+    /// pipelined frame-by-frame behind the Level 1 root that predicts them.
+    pub fn set_threads(&mut self, n: usize) { self.threads = if n == 0 { underpressure::par::threads_default() } else { n }; }
+    pub fn threads(&self) -> usize { self.threads }
     pub fn header(&self) -> &Header { &self.hdr }
     /// Total bytes fetched from the source so far (header + index + every range).
     pub fn bytes_read(&self) -> u64 { self.bytes_read }
@@ -196,26 +201,49 @@ impl<S: RangeSource> UpaStream<S> {
     }
 
     /// Decode one 1-second segment of a selection. Only that segment's selected branch bytes are read.
+    ///
+    /// When the selection includes the root, the decoded root is cached; a following decode of the same segment that
+    /// needs the root (e.g. Selection::All, which is root-predicted) reuses it: the root bytes are not fetched again
+    /// and the root chain is not re-decoded. Output is bit-identical either way.
     pub fn decode_segment(&mut self, seg: u32, sel: &Selection) -> Result<Segment> {
         if seg >= self.hdr.nseg { return err(format!("segment {} out of range (0..{})", seg, self.hdr.nseg)); }
-        let sels = self.resolve(sel)?; let need = self.needed(&sels);
+        let sels = self.resolve(sel)?; let mut need = self.needed(&sels);
         let segsz = self.hdr.seg_samples(); let start = seg as u64 * segsz; let cnt = (self.hdr.total_samples - start).min(segsz);
+        let hint = match &self.root_cache { Some((s, l, r)) if *s == seg && need[0] => Some((l.clone(), r.clone())), _ => None };
         // Minimal single-segment container: header (nseg = 1) + index (unselected branches have length 0) + selected blobs.
         let nb = self.hdr.branches.len();
         let mut h = self.hdr.clone(); h.nseg = 1; h.total_samples = cnt; h.spatial_off = 0; h.spatial_len = 0;
         let mut file = h.to_bytes(); let data_off = (file.len() + 8 + 8 * nb) as u64;
         file.extend(data_off.to_le_bytes());
         let ent = self.index[seg as usize].1.clone();
+        if hint.is_some() { need[0] = false; } // root supplied from the cache: not fetched again
         for b in 0..nb { file.extend((if need[b] { ent[b].0 } else { 0 }).to_le_bytes()); file.extend(ent[b].1.to_le_bytes()); }
         for (a, z) in self.ranges(seg, &need) { let d = self.rd(a, (z - a) as usize)?; file.extend(d); }
         let mut u = UpaFile::from_bytes(file)?;
-        let mut planes = Vec::new();
+        if let Some((l, r)) = hint { u.set_root_hint(0, l, r); }
+        let mut planes = Vec::new(); let mut root: Option<(Chan, Chan)> = None;
+        let root_at = sels.iter().position(|s| *s == Sel::Root).map(|p| sels[..p].iter().map(|s| if *s == Sel::Root { 2 } else { 1 }).sum::<usize>());
         u.decode(&sels, self.threads, false, &mut |_, chs| {
+            if let Some(i) = root_at { root = Some((chs[i].clone(), chs[i + 1].clone())); }
             planes = chs.iter().map(|c| match c { Chan::I(v) => Plane::I24(v.iter().map(|&x| x as i32).collect()), Chan::F(v) => Plane::F32(v.iter().map(|&x| f32::from_bits(x)).collect()) }).collect();
             Ok(())
         })?;
+        if let Some((l, r)) = root { self.root_cache = Some((seg, l, r)); }
         Ok(Segment { index: seg, start_sample: start, samples: cnt as usize, planes })
     }
+
+    /// Tree-level stepped start: decode the Level 1 stereo root of seg first (the cheapest branch, ~18-31% of the
+    /// bytes), hand it to on_root so playback can start immediately at the native sample rate, then decode the full
+    /// selection (Level 2 chains in parallel, predicted from the already-decoded root, which is not fetched or decoded
+    /// again) and return it. The returned segment is bit-identical to decode_segment(seg, sel).
+    pub fn decode_segment_root_first(&mut self, seg: u32, sel: &Selection, on_root: impl FnOnce(&Segment)) -> Result<Segment> {
+        let root = self.decode_segment(seg, &Selection::Root)?;
+        on_root(&root);
+        if *sel == Selection::Root { return Ok(root); }
+        self.decode_segment(seg, sel)
+    }
+    /// Forget the cached root (frees ~2 x segment_samples x 8 bytes).
+    pub fn clear_root_cache(&mut self) { self.root_cache = None; }
 
     /// Iterate every segment of a selection in order.
     pub fn segments<'a>(&'a mut self, sel: &'a Selection) -> impl Iterator<Item = Result<Segment>> + 'a {

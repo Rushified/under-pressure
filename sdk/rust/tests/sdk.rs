@@ -57,3 +57,27 @@ fn seek_locates_exact_sample() {
     let mut one = Vec::new(); s.interleave_le(&mut one);
     assert_eq!(&one[off as usize * 6..off as usize * 6 + 6], &all[i..i + 6]);
 }
+
+#[test]
+fn stepped_start_root_first_bit_exact_and_threads() {
+    // v1.2.1: decode_segment_root_first == root-only + full decode; multi-threaded == single-threaded; root reuse reads no root bytes twice.
+    for f in ["wtc_studio_11ch_24_96.upa", "spatial_orbit_demo.upa"] {
+        let p = sample(f);
+        let mut one = UpaStream::open(&p).unwrap(); one.set_threads(1);
+        let mut many = UpaStream::open(&p).unwrap(); many.set_threads(0); assert!(many.threads() >= 1);
+        let n = one.info().segments;
+        for seg in 0..n {
+            let mut a = vec![]; let mut b = vec![]; let mut r1 = vec![]; let mut r2 = vec![];
+            one.decode_segment(seg, &Selection::All).unwrap().interleave_le(&mut a);
+            one.decode_segment(seg, &Selection::Root).unwrap().interleave_le(&mut r1);
+            let before = many.bytes_read();
+            let full = many.decode_segment_root_first(seg, &Selection::All, |root| root.interleave_le(&mut r2)).unwrap();
+            full.interleave_le(&mut b);
+            assert_eq!(a, b, "{} seg {} full mismatch", f, seg);
+            assert_eq!(r1, r2, "{} seg {} root mismatch", f, seg);
+            let all_ranges: u64 = many.segment_ranges(seg, &Selection::All).unwrap().iter().map(|(x, y)| y - x).sum();
+            assert_eq!(many.bytes_read() - before, all_ranges, "{} seg {}: stepped start should read the root once", f, seg);
+        }
+    }
+}
+

@@ -100,6 +100,29 @@ Examples: `cargo run --release --example stream_decode -- in.upa out.wav root|al
 - Seeks and root/all switches are serviced in **35–40 ms** at 48 kHz (orbit) and **75–150 ms** at 96 kHz / 11 ch (wtc) with `--level default` segments (one segment decode). During that time the engine outputs silence, keeps host time moving, and then drops exactly the frames the host has passed. Playback lines back up with the host timeline to the sample. To make jumps instant, keep a second engine pre-rolled at loop or cue points.
 - Use `upa_stream_set_threads(s, 2)` for the bed (11–16 ch at 96 kHz) so a segment decodes well within 1 s of audio.
 
+## Stepped starts and multi-threaded seek (v1.2.1)
+
+UpaStream now uses all cores by default (set_threads(0) / upa_stream_set_threads(s, 0) = auto; wasm32 = 1). The Level 2 chains of a segment decode in parallel, pipelined behind the root.
+
+**Rust**
+
+    let full = stream.decode_segment_root_first(seg, &Selection::All, |root| {
+        // root: 2-channel Level 1 segment, ready ~3-6x sooner than the full one -> start playback now
+    })?;  // full: bit-identical to decode_segment(seg, &Selection::All)
+
+**C**
+
+    upa_stream_decode_segment_root_first_f32(s, seg, sel, n, root_buf, 2 * seg_samples, on_root, user, out, out_cap, &samples);
+
+Decoding the root selection and then the full selection of the same segment back-to-back also reuses the cached root. The root bytes are fetched once, and the root chain is decoded once. The test stepped_start_root_first_bit_exact_and_threads in tests/sdk.rs checks this, along with bit-exactness against the single-threaded decode for every segment of both demo files.
+
+Measured with cargo run --release --example seek_latency (8 cores):
+
+| File | Full L2, 1 thread | Full L2, 2 threads (old DAW setting) | Full L2, 8 threads | Stepped: L1 root first audio | Stepped: full L2 after root |
+|---|---|---|---|---|---|
+| wtc_studio_11ch_24_96.upa (11 ch, 96 kHz) | 112 ms | 74.2 ms -> **63.8 ms** | 44.7 ms -> **35.3 ms** | **19.4 ms** | 24.8 ms |
+| spatial_orbit_demo.upa (12 ch, 48 kHz) | 57 ms | 35.4 ms -> **31.4 ms** | 20.0 ms -> 21.7 ms (same within noise) | **7.5 ms** | 15.1 ms |
+
 ## How this was verified (Dec 12, 2026, v1.2.1, in-repo)
 
 Run from inside the libunderpressure repo (branch `v1.1-tuning`, `sdk/` at the repo root, `libunderpressure = { path = ".." }`), against the `--level default` samples in `docs/samples/`.

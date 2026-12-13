@@ -1,7 +1,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 pub fn threads_default() -> usize { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) }
+#[cfg(target_arch = "wasm32")]
+pub fn threads_default() -> usize { 1 }
 pub fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, threads: usize, f: F) -> Vec<T> {
     if n == 0 { return Vec::new(); }
+    // wasm32 (browser / Node player): always single-threaded, tasks run in index order.
+    #[cfg(target_arch = "wasm32")]
+    let t = { let _ = threads; 1 };
+    #[cfg(not(target_arch = "wasm32"))]
     let t = threads.max(1).min(n);
     if t == 1 { return (0..n).map(|i| f(i)).collect(); }
     let next = AtomicUsize::new(0);

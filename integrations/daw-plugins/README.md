@@ -29,6 +29,21 @@ integrations/daw-plugins/
 - **File.** Load through `clap.state` (path + mode + gain + sync), the `com.underpressure.player.file/1` extension, or the `UPA_CLAP_FILE` env var.
 - **Known limits.** There is no sample-rate conversion, so run the host at the file's rate (48 kHz for the orbit demo, 96 kHz for wtc). Parameter events are applied at block start, not at their exact sample position. There is no GUI yet, so load files through state, the extension, or the env var.
 
+## Stepped starts (v1.2.1)
+
+When playback starts, seeks, or switches into All (bed) mode, the reader thread works in three steps. All of it runs on the reader thread: the audio thread is untouched (wait-free, 0 allocations).
+
+1. It decodes only the **Level 1 stereo root** of the target segment and publishes it right away on outputs 0/1, at the native rate.
+2. It decodes the full Level 2 bed (multi-threaded, reusing the root).
+3. It promotes with a 15 ms equal-power crossfade (UPA_DAW_XFADE_MS). Later segments stream the full bed directly.
+
+How much root is buffered adapts to the measured decode time.
+
+- Engine API: upa_daw_set_stepped_start(e, on) / upa_daw_stepped_start(e). The default is on. UpaDawStats adds last_first_audio_ms, last_promote_ms and promotions.
+- CLAP: the "Stepped Start" parameter (id 28, default On). Off = strict full-branch, bit-exact output from the first sample.
+- VST3 / AU use the engine default (on).
+- The reader now decodes with all cores (it used 2 threads before).
+
 ## Build
 ```sh
 # Linux, no CMake (what was verified), from the libunderpressure repo root:

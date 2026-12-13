@@ -35,6 +35,37 @@ function wasmOpen(bytes) {
   return JSON.parse(text(X.upa_info()));
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
+
+/* ---------- v1.2.1 tree-level stepped start ----------
+   Starting (or switching into) Level 2 / Level 3 playback before that level is decoded: decode ONLY the Level 1 stereo
+   root of the starting segment, play it at once (native sample rate, gapless per-segment AudioBufferSourceNodes), keep
+   scheduling root segments while the full level decodes, then promote with a 20 ms equal-power crossfade. */
+const XFADE = 0.02;
+const PV = { nodes: [], gain: null, next: 0, seg: 0, seg0: 0, inner: 0, t0: 0, off: 0, bytes: 0, firstMs: 0 };
+function eqCurve(up) { const n = 64, c = new Float32Array(n); for (let i = 0; i < n; i++) { const x = i / (n - 1) * Math.PI / 2; c[i] = up ? Math.sin(x) : Math.cos(x); } return c; }
+function previewSeg() {
+  const X = S.X, info = S.info, sr = info.sample_rate; if (!PV.gain || PV.seg >= X.upa_nseg()) return false;
+  const b0 = X.upa_bytes_read(); const n = X.upa_decode_seg(1, PV.seg); if (n < 0) throw new Error(text(-n)); PV.bytes += X.upa_bytes_read() - b0;
+  const out = new Float32Array(X.memory.buffer, X.upa_out_ptr(), n * 2);
+  const skip = PV.seg === PV.seg0 ? PV.inner : 0, len = n - skip; PV.seg++; if (len <= 0) return true;
+  const b = new AudioBuffer({ length: len, numberOfChannels: 2, sampleRate: sr });
+  for (let c = 0; c < 2; c++) b.copyToChannel(out.subarray(c * n + skip, (c + 1) * n), c);
+  const src = S.ctx.createBufferSource(); src.buffer = b; src.connect(PV.gain); src.start(PV.next); PV.next += len / sr; PV.nodes.push(src); return true;
+}
+function previewStart(t) {
+  const info = S.info, sr = info.sample_rate, segS = info.frame_size * info.frames_per_seg, smp = Math.floor(t * sr); const t0 = performance.now();
+  PV.seg0 = PV.seg = Math.floor(smp / segS); PV.inner = smp % segS; PV.bytes = 0; PV.nodes = [];
+  PV.gain = S.ctx.createGain(); PV.gain.connect(S.master); PV.t0 = PV.next = S.ctx.currentTime + 0.005; PV.off = t;
+  previewSeg(); PV.firstMs = performance.now() - t0;
+}
+function previewFeed() { while (PV.gain && PV.next - S.ctx.currentTime < 1.5 && previewSeg()) {} }
+function previewTime() { return PV.off + Math.max(0, S.ctx.currentTime - PV.t0); }
+function previewStop(fade) {
+  if (!PV.gain) return; const g = PV.gain, now = S.ctx.currentTime, ns = PV.nodes; PV.gain = null; PV.nodes = [];
+  if (fade > 0) { g.gain.cancelScheduledValues(now); g.gain.setValueCurveAtTime(eqCurve(false), now, fade); }
+  for (const n of ns) { try { n.stop(now + fade + 0.005); } catch (e) {} }
+  setTimeout(() => g.disconnect(), (fade + 0.2) * 1000);
+}
 async function decodeLevel(mode) {
   if (S.cache[mode]) return S.cache[mode];
   const X = S.X, info = S.info; const nseg = X.upa_nseg(); const audioMode = mode === 1 ? 1 : 2;
@@ -45,16 +76,16 @@ async function decodeLevel(mode) {
   let bytes = 0;
   if (!buf) {
     buf = new AudioBuffer({ length: info.total_samples, numberOfChannels: nch, sampleRate: info.sample_rate });
-    X.upa_begin();
+    X.upa_begin(); PV.bytes = 0;
     for (let s = 0; s < nseg; s++) {
       const t = performance.now(); const n = X.upa_decode_seg(audioMode, s); ms += performance.now() - t;
       if (n < 0) throw new Error(text(-n));
       const out = new Float32Array(X.memory.buffer, X.upa_out_ptr(), n * nch);
       for (let c = 0; c < nch; c++) buf.copyToChannel(out.subarray(c * n, (c + 1) * n), c, pos);
       pos += n; setProg((s + 1) / nseg); status('Decoding Level ' + mode + ' in WebAssembly… ' + Math.round(100 * (s + 1) / nseg) + '%');
-      if (s % 2 === 1) await tick();
+      if (PV.gain) { previewFeed(); await tick(); } else if (s % 2 === 1) await tick();
     }
-    bytes = X.upa_bytes_read();
+    bytes = X.upa_bytes_read() - PV.bytes; // root-preview reads are not part of this level's byte count
     if (audioMode === 2 && !S.cache[2]) S.cache[2] = { buf, ms, bytes, spatial: null };
   } else bytes = S.cache[2].bytes;
   let spatial = null;
@@ -119,14 +150,16 @@ function buildGraph(level) {
   }
   return g;
 }
+function stopSrcAll() { previewStop(0); stopSrc(); }
 function stopSrc() { if (S.src) { S.src.onended = null; try { S.src.stop(); } catch (e) {} S.src.disconnect(); S.src = null; } if (S.graph) { S.graph.out.disconnect(); S.graph = null; } }
-function startAt(off) {
-  stopSrc(); if (!S.cur) return; const ctx = S.ctx; const dur = S.cur.buf.duration; off = Math.max(0, Math.min(off, dur - 0.01));
-  S.graph = buildGraph(S.mode); const src = ctx.createBufferSource(); src.buffer = S.cur.buf; src.loop = S.loop; src.connect(S.graph.input);
+function startAt(off, fadeIn) {
+  stopSrc(); previewStop(fadeIn ? fadeIn : 0); if (!S.cur) return; const ctx = S.ctx; const dur = S.cur.buf.duration; off = Math.max(0, Math.min(off, dur - 0.01));
+  S.graph = buildGraph(S.mode);
+  if (fadeIn) S.graph.out.gain.setValueCurveAtTime(eqCurve(true), ctx.currentTime, fadeIn); const src = ctx.createBufferSource(); src.buffer = S.cur.buf; src.loop = S.loop; src.connect(S.graph.input);
   src.onended = () => { if (S.src === src) { S.playing = false; S.offset = 0; S.src = null; ui(); } };
   S.t0 = ctx.currentTime; S.offset = off; src.start(0, off); S.src = src; S.playing = true; ui();
 }
-function curTime() { if (!S.cur) return 0; const d = S.cur.buf.duration; if (!S.playing || !S.ctx) return S.offset; let t = S.offset + (S.ctx.currentTime - S.t0); return S.loop ? t % d : Math.min(t, d); }
+function curTime() { if (PV.gain && S.ctx) return previewTime(); if (!S.cur) return 0; const d = S.cur.buf.duration; if (!S.playing || !S.ctx) return S.offset; let t = S.offset + (S.ctx.currentTime - S.t0); return S.loop ? t % d : Math.min(t, d); }
 
 /* ---------- loading ---------- */
 async function fetchBytes(url) {
@@ -137,7 +170,7 @@ async function fetchBytes(url) {
   return got === total ? out : out.subarray(0, got);
 }
 async function openTrack(key, bytes, name) {
-  if (S.busy || !S.X) return; S.busy = true; const wasPlaying = S.playing; stopSrc(); S.playing = false; S.offset = 0;
+  if (S.busy || !S.X) return; S.busy = true; const wasPlaying = S.playing; stopSrcAll(); S.playing = false; S.offset = 0;
   S.cache = {}; S.cur = null; S.info = null; S.track = key; ui();
   try {
     const t = TRACKS[key]; $('title').textContent = t ? t.title : name; $('meta').textContent = t ? t.meta : 'Local file';
@@ -151,10 +184,14 @@ async function openTrack(key, bytes, name) {
 async function switchMode(mode, autoplay) {
   if (!S.info) { S.mode = mode; ui(); return; }
   const t = curTime(); const was = autoplay !== undefined ? autoplay : S.playing; S.mode = mode; ui();
-  try { const r = await decodeLevel(mode); S.cur = r; if (mode === 3) resetTrails(); telemetry(); setProg(1);
-    status(mode === 3 && !r.spatial ? 'This file has no Level 3 spatial leaves — playing Level 2.' : 'Ready · Level ' + mode + ' decoded in ' + r.ms.toFixed(0) + ' ms');
-    if (was && S.ctx) startAt(t); else { S.offset = Math.min(t, r.buf.duration); }
-  } catch (e) { status('⚠ ' + e.message); }
+  // stepped start: Level 2/3 not decoded yet and we are (about to be) playing -> Level 1 root first
+  const stepped = was && S.ctx && mode >= 2 && !S.cache[mode] && !(mode === 3 && S.cache[2]);
+  try {
+    if (stepped) { stopSrc(); previewStart(t); S.playing = true; ui(); status('▶ Level 1 stereo root playing (first audio in ' + PV.firstMs.toFixed(0) + ' ms) · decoding Level ' + mode + '…'); }
+    const r = await decodeLevel(mode); S.cur = r; if (mode === 3) resetTrails(); telemetry(); setProg(1);
+    status(mode === 3 && !r.spatial ? 'This file has no Level 3 spatial leaves — playing Level 2.' : (stepped ? 'Promoted Level 1 root → Level ' + mode + ' (root first audio ' + PV.firstMs.toFixed(0) + ' ms, full level ' + r.ms.toFixed(0) + ' ms)' : 'Ready · Level ' + mode + ' decoded in ' + r.ms.toFixed(0) + ' ms'));
+    if (stepped && PV.gain) startAt(previewTime(), XFADE); else if (was && S.ctx && !(stepped && !S.playing)) startAt(S.src ? curTime() : t); else { previewStop(0); S.offset = Math.min(t, r.buf.duration); }
+  } catch (e) { previewStop(0); status('⚠ ' + e.message); }
   ui();
 }
 
@@ -187,7 +224,7 @@ function setRangeFill(el) { el.style.setProperty('--p', (100 * (el.value - el.mi
 $('play').addEventListener('click', () => {
   ensureCtx(); // synchronous, inside the gesture
   if (!S.cur) { if (!S.track && !S.busy) openTrack('wtc').then(() => { if (S.cur && !S.playing) startAt(0); }); return; }
-  if (S.playing) { S.offset = curTime(); stopSrc(); S.playing = false; ui(); } else startAt(S.offset);
+  if (S.playing) { S.offset = curTime(); stopSrcAll(); S.playing = false; ui(); } else startAt(S.offset);
 });
 for (const b of document.querySelectorAll('[data-track]')) b.addEventListener('click', () => { ensureCtx(); if (S.track !== b.dataset.track) openTrack(b.dataset.track); });
 $('fileIn').addEventListener('change', async (e) => { const f = e.target.files[0]; if (!f) return; ensureCtx(); $('localName').textContent = f.name;

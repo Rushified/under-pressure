@@ -9,6 +9,13 @@
  *   audio thread   : upa_daw_process / seek / set_mode / set_gain_db / sync_transport / objects_at / position
  *                    -> wait-free: no locks, no heap allocation, no syscalls, no I/O.
  *
+ * Tree-level stepped starts (v1.2.1, default ON): when playback starts, seeks or switches into the full bed (ALL) mode,
+ * the reader first decodes ONLY the Level 1 stereo root of the target segment and publishes it at once (out 0/1, native
+ * sample rate, no resampling), then decodes the full Level 2 selection (multi-threaded, reusing the decoded root) and
+ * crossfades root -> bed over UPA_DAW_XFADE_MS with an equal-power curve; later segments stream the full bed directly.
+ * All of this runs on the reader thread: the audio thread is unchanged (wait-free, zero allocations).
+ * upa_daw_set_stepped_start(e, 0) gives strict full-branch, bit-exact output from the first sample (offline / tests).
+ *
  * Seeking is sample-accurate: a seek picks segment = sample / segment_samples and offset = sample % segment_samples;
  * while the reader services it the engine emits silence but keeps host time running, then drops exactly the frames
  * the host has moved past, so playback re-locks to the host timeline sample-for-sample.
@@ -22,6 +29,7 @@ extern "C" {
 
 #define UPA_DAW_MAX_OUT 16      /* bed channels exposed to hosts */
 #define UPA_DAW_MAX_OBJECTS 16  /* Level 3 objects exposed as parameters/state */
+#define UPA_DAW_XFADE_MS 15     /* stepped-start root -> full bed crossfade */
 
 typedef enum { UPA_MON_ROOT = 0, /* Level 1 stereo root (out 0/1) */ UPA_MON_ALL = 1 /* full multichannel bed */ } UpaMonitorMode;
 
@@ -30,6 +38,9 @@ typedef struct UpaDawObject { int32_t channel; float azimuth_deg, elevation_deg,
 typedef struct UpaDawStats {
     uint64_t underruns, seeks, segments_decoded, bytes_read, pending_seek_blocks;
     double max_segment_decode_ms, last_seek_service_ms;
+    /* v1.2.1 stepped starts: reader-side time from the last start/seek request to the first frames published
+       (time-to-first-audio) and to the full Level 2 promotion; promotions = completed root -> full crossfades. */
+    double last_first_audio_ms, last_promote_ms; uint64_t promotions;
 } UpaDawStats;
 
 typedef struct UpaDawEngine UpaDawEngine;
@@ -64,6 +75,9 @@ uint32_t upa_daw_process(UpaDawEngine *e, float *const *out, uint32_t nch, uint3
 void upa_daw_seek(UpaDawEngine *e, uint64_t sample);
 void upa_daw_set_mode(UpaDawEngine *e, UpaMonitorMode mode);
 UpaMonitorMode upa_daw_mode(const UpaDawEngine *e);
+/* Stepped starts on/off (default 1). Any thread; applies from the next start / seek / mode switch. */
+void upa_daw_set_stepped_start(UpaDawEngine *e, int on);
+int upa_daw_stepped_start(const UpaDawEngine *e);
 void upa_daw_set_gain_db(UpaDawEngine *e, float db);   /* ramped per block; 0 dB is bit-transparent */
 /* Host transport follow: seeks when the host position (in file samples) jumps away from the engine's. */
 void upa_daw_sync_transport(UpaDawEngine *e, int playing, uint64_t host_sample);

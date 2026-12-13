@@ -19,12 +19,12 @@
 #include "upa_daw_engine.h"
 #include "upa_clap_ext.h"
 
-enum { P_GAIN = 0, P_MODE, P_SYNC, P_POS, P_OBJ0, N_OBJ_PARAMS = 8, P_COUNT = P_OBJ0 + 3 * N_OBJ_PARAMS };
+enum { P_GAIN = 0, P_MODE, P_SYNC, P_POS, P_OBJ0, N_OBJ_PARAMS = 8, P_STEP = P_OBJ0 + 3 * N_OBJ_PARAMS, P_COUNT };
 
 typedef struct {
     clap_plugin_t plugin; const clap_host_t *host; UpaDawEngine *eng;
     double sr; uint32_t max_frames; int active;
-    double gain_db; int mode, sync;   /* main-thread copies; the audio thread owns the engine values */
+    double gain_db; int mode, sync, step;   /* main-thread copies; the audio thread owns the engine values */
     double ro[P_COUNT];               /* last read-only values sent to the host */
     _Atomic int ready, in_process; float *bed_tmp[UPA_DAW_MAX_OUT]; float *bed_mem;
 } Plug;
@@ -36,7 +36,7 @@ static const clap_plugin_descriptor_t k_desc = {
     "", "", "1.2.1", "Lossless .upa playback: Level 1 stereo root or full multichannel bed, host-synced, Level 3 object parameters", k_features };
 
 static Plug *P(const clap_plugin_t *p) { return (Plug *)p->plugin_data; }
-static void apply_settings(Plug *p) { upa_daw_set_gain_db(p->eng, (float)p->gain_db); upa_daw_set_mode(p->eng, (UpaMonitorMode)p->mode); }
+static void apply_settings(Plug *p) { upa_daw_set_stepped_start(p->eng, p->step); upa_daw_set_gain_db(p->eng, (float)p->gain_db); upa_daw_set_mode(p->eng, (UpaMonitorMode)p->mode); }
 
 /* ---------- file loading (main thread) ---------- */
 static bool load_file(const clap_plugin_t *plugin, const char *path) {
@@ -53,7 +53,7 @@ static const char *file_error(const clap_plugin_t *plugin) { return upa_daw_last
 static const upa_clap_plugin_file_t k_file_ext = { load_file, file_path, file_error };
 
 /* ---------- lifecycle ---------- */
-static bool p_init(const clap_plugin_t *plugin) { Plug *p = P(plugin); p->eng = upa_daw_create(); p->sync = 1; atomic_store(&p->ready, 1);
+static bool p_init(const clap_plugin_t *plugin) { Plug *p = P(plugin); p->eng = upa_daw_create(); p->sync = 1; p->step = 1; atomic_store(&p->ready, 1);
     const char *env = getenv("UPA_CLAP_FILE"); if (p->eng && env && *env) load_file(plugin, env); return p->eng != NULL; }
 static void p_destroy(const clap_plugin_t *plugin) { Plug *p = P(plugin); upa_daw_destroy(p->eng); free(p->bed_mem); free(p); }
 static bool p_activate(const clap_plugin_t *plugin, double sr, uint32_t minf, uint32_t maxf) {
@@ -79,6 +79,7 @@ static bool pr_info(const clap_plugin_t *plugin, uint32_t i, clap_param_info_t *
         info->flags = CLAP_PARAM_IS_AUTOMATABLE; break;
     case P_MODE: snprintf(info->name, sizeof info->name, "Monitor"); info->max_value = 1; info->flags = CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_ENUM | CLAP_PARAM_IS_AUTOMATABLE; break;
     case P_SYNC: snprintf(info->name, sizeof info->name, "Host Sync"); info->max_value = 1; info->default_value = 1; info->flags = CLAP_PARAM_IS_STEPPED; break;
+    case P_STEP: snprintf(info->name, sizeof info->name, "Stepped Start"); info->max_value = 1; info->default_value = 1; info->flags = CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE; break;
     case P_POS: snprintf(info->name, sizeof info->name, "Position"); info->max_value = 86400; info->flags = CLAP_PARAM_IS_READONLY; break;
     default: { int o = (int)(i - P_OBJ0) / 3, k = (int)(i - P_OBJ0) % 3; static const char *const nm[3] = { "Azimuth", "Elevation", "Distance" };
         const char *on = o < upa_daw_object_count(p->eng) ? upa_daw_object_name(p->eng, o) : "";
@@ -98,13 +99,13 @@ static double ro_value(Plug *p, clap_id id) {
 }
 static bool pr_value(const clap_plugin_t *plugin, clap_id id, double *v) {
     Plug *p = P(plugin); if (id >= P_COUNT) return false;
-    *v = id == P_GAIN ? p->gain_db : id == P_MODE ? p->mode : id == P_SYNC ? p->sync : ro_value(p, id); return true;
+    *v = id == P_GAIN ? p->gain_db : id == P_MODE ? p->mode : id == P_SYNC ? p->sync : id == P_STEP ? p->step : ro_value(p, id); return true;
 }
 static bool pr_to_text(const clap_plugin_t *plugin, clap_id id, double v, char *out, uint32_t cap) {
     (void)plugin; if (id >= P_COUNT) return false;
     if (id == P_GAIN) snprintf(out, cap, "%.1f dB", v);
     else if (id == P_MODE) snprintf(out, cap, "%s", v >= 0.5 ? "All channels (bed)" : "Level 1 stereo root");
-    else if (id == P_SYNC) snprintf(out, cap, "%s", v >= 0.5 ? "On" : "Off");
+    else if (id == P_SYNC || id == P_STEP) snprintf(out, cap, "%s", v >= 0.5 ? "On" : "Off");
     else if (id == P_POS) snprintf(out, cap, "%.3f s", v);
     else snprintf(out, cap, (id - P_OBJ0) % 3 == 2 ? "%.2f m" : "%.1f deg", v);
     return true;
@@ -121,12 +122,13 @@ static void handle_event(Plug *p, const clap_event_header_t *h) {
     case P_GAIN: p->gain_db = ev->value; upa_daw_set_gain_db(p->eng, (float)ev->value); break;
     case P_MODE: p->mode = ev->value >= 0.5; upa_daw_set_mode(p->eng, (UpaMonitorMode)p->mode); break;
     case P_SYNC: p->sync = ev->value >= 0.5; break;
+    case P_STEP: p->step = ev->value >= 0.5; upa_daw_set_stepped_start(p->eng, p->step); break;
     default: break;
     }
 }
 static void push_ro(Plug *p, const clap_output_events_t *out) {
     if (!out) return;
-    for (clap_id id = P_POS; id < P_COUNT; id++) {
+    for (clap_id id = P_POS; id < P_STEP; id++) {
         if (id >= P_OBJ0 && (int)(id - P_OBJ0) / 3 >= upa_daw_object_count(p->eng)) break;
         double v = ro_value(p, id); if (fabs(v - p->ro[id]) < (id == P_POS ? 0.01 : 1e-4)) continue;
         clap_event_param_value_t ev; memset(&ev, 0, sizeof ev);

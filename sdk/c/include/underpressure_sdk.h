@@ -67,7 +67,7 @@ void upa_stream_close(UpaStream *s);
 int32_t upa_stream_info(const UpaStream *s, UpaStreamInfo *out);
 /* kind: 0 = Level 1 root, 1 = Level 2 channel, 2 = Level 3 spatial leaf; channel = -1 for the root.  Any out pointer may be NULL. */
 int32_t upa_stream_branch(const UpaStream *s, uint32_t i, uint32_t *kind, uint32_t *level, int32_t *channel, uint64_t *bytes, char *name_buf, size_t name_cap);
-void upa_stream_set_threads(UpaStream *s, uint32_t n); /* codec worker threads per segment (default 1) */
+void upa_stream_set_threads(UpaStream *s, uint32_t n); /* codec worker threads per segment (default / 0 = all cores) */
 uint64_t upa_stream_bytes_read(const UpaStream *s);   /* bytes fetched through I/O so far */
 /* channels[i] = UPA_SEL_ROOT or a master channel index.  Returns the number of output channels (0 on error). */
 uint32_t upa_stream_output_channels(const UpaStream *s, const int32_t *channels, uint32_t n);
@@ -78,6 +78,14 @@ int32_t upa_stream_segment_ranges(const UpaStream *s, uint32_t seg, const int32_
 int32_t upa_stream_decode_segment(UpaStream *s, uint32_t seg, const int32_t *channels, uint32_t n, uint8_t *out, size_t out_cap, uint64_t *out_samples);
 /* Same, as interleaved float32 (int24 * 2^-23, exact).  out_cap in floats. */
 int32_t upa_stream_decode_segment_f32(UpaStream *s, uint32_t seg, const int32_t *channels, uint32_t n, float *out, size_t out_cap, uint64_t *out_samples);
+/* Tree-level stepped start (v1.2.1): decode the Level 1 root of seg into root_scratch (interleaved L/R float32, root_cap
+ * floats >= 2 * segment_samples), call on_root(user, root, samples) so playback can start at once, then decode the full
+ * selection into out (Level 2 chains in parallel, predicted from the cached root, which is not read or decoded again).
+ * out is bit-identical to upa_stream_decode_segment_f32.  Calling the ROOT selection and then the full selection of the
+ * same segment back-to-back gets the same root reuse.  on_root may be NULL. */
+int32_t upa_stream_decode_segment_root_first_f32(UpaStream *s, uint32_t seg, const int32_t *channels, uint32_t n,
+    float *root_scratch, size_t root_cap, void (*on_root)(void *user, const float *root_lr, uint64_t samples), void *user,
+    float *out, size_t out_cap, uint64_t *out_samples);
 /* Level 3 spatial JSON (byte-identical to the encoder's input) or NULL if none. Owned by s, valid until upa_stream_close. */
 const char *upa_stream_spatial_json(UpaStream *s, size_t *len);
 

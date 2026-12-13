@@ -74,6 +74,7 @@ unsafe fn sel(ch: *const i32, n: u32) -> Result<Selection, String> {
     if !name_buf.is_null() && name_cap > 0 { let n = b.name.len().min(name_cap - 1); std::ptr::copy_nonoverlapping(b.name.as_ptr(), name_buf as *mut u8, n); *name_buf.add(n) = 0; }
     0
 }
+/// n = 0: all cores (the default).
 #[no_mangle] pub unsafe extern "C" fn upa_stream_set_threads(s: *mut UpaStream, n: u32) { if !s.is_null() { (*s).s.set_threads(n as usize); } }
 #[no_mangle] pub unsafe extern "C" fn upa_stream_bytes_read(s: *const UpaStream) -> u64 { if s.is_null() { 0 } else { (*s).s.bytes_read() } }
 #[no_mangle] pub unsafe extern "C" fn upa_stream_output_channels(s: *const UpaStream, ch: *const i32, n: u32) -> u32 {
@@ -105,6 +106,18 @@ unsafe fn sel(ch: *const i32, n: u32) -> Result<Selection, String> {
         let o = std::slice::from_raw_parts_mut(out, sg.samples * nc);
         for (c, p) in sg.planes.iter().enumerate() { for t in 0..sg.samples { o[t * nc + c] = p.f32_at(t); } }
         if !out_samples.is_null() { *out_samples = sg.samples as u64; } Ok(0) }, -1)
+}
+/// Tree-level stepped start: decodes the Level 1 root of seg (interleaved L/R float32) and calls on_root(user, lr, samples)
+/// so playback can begin immediately, then decodes the full selection (reusing that root) into out like
+/// upa_stream_decode_segment_f32. on_root may be NULL. root_scratch receives the root (cap in floats, >= 2*segment_samples).
+#[no_mangle] pub unsafe extern "C" fn upa_stream_decode_segment_root_first_f32(s: *mut UpaStream, seg: u32, ch: *const i32, n: u32,
+    root_scratch: *mut f32, root_cap: usize, on_root: Option<unsafe extern "C" fn(*mut c_void, *const f32, u64)>, user: *mut c_void,
+    out: *mut f32, out_cap: usize, out_samples: *mut u64) -> i32 {
+    if s.is_null() || out.is_null() || root_scratch.is_null() { set_err("null arg"); return -1; }
+    let root_sel = [-1i32]; let mut rs = 0u64;
+    if upa_stream_decode_segment_f32(s, seg, root_sel.as_ptr(), 1, root_scratch, root_cap, &mut rs) != 0 { return -1; }
+    if let Some(cb) = on_root { cb(user, root_scratch, rs); }
+    upa_stream_decode_segment_f32(s, seg, ch, n, out, out_cap, out_samples)
 }
 /// Level 3 spatial JSON rebuilt byte-for-byte (NULL + empty error when the file has none). Owned by the stream.
 #[no_mangle] pub unsafe extern "C" fn upa_stream_spatial_json(s: *mut UpaStream, len: *mut usize) -> *const c_char {

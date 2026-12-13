@@ -57,6 +57,21 @@ Every level writes the same bitstream and decodes with the same decoder; the lev
 
 Both clips decode through both wasm builds with **0 mismatched samples** against the source WAV, and the spatial JSON is rebuilt byte-identical (`wasm/test_node.js`).
 
+## Tree-level stepped starts + multi-threaded seek (1.2.1)
+
+- **Multi-threaded segment decode:** inside one 1-second segment, every Level 2 channel chain decodes on its own core, and the chains run **frame by frame right behind the Level 1 root that predicts them**. Before this, the whole root had to finish first. The work is spread over one task list with the pure-std pool in src/par.rs, with no new dependencies. wasm32 always runs it on one thread, in order. The output is bit-identical.
+- **Root hint:** UpaFile::set_root_hint(seg, l, r) passes in a Level 1 root that is already decoded and verified. The next decode then skips reading the root bytes and skips the root chain.
+- **Stepped starts:** a player decodes **only the Level 1 stereo root** of the target segment first. It starts audio at the native sample rate right away (no resampling, no clock change). It then decodes the full Level 2/3 selection, reusing that root, and crossfades into it. SDK: UpaStream::decode_segment_root_first and upa_stream_decode_segment_root_first_f32. DAW engine: upa_daw_set_stepped_start, plus the CLAP "Stepped Start" parameter (on by default; off = strict bit-exact). Web player: docs/app.js.
+
+Segment decode time = what a player waits for after a start or seek (sdk/rust/examples/seek_latency.rs, 8 cores, median over every segment, Dec 12, 2026):
+
+| File | Full L2, 1 thread | Full L2, 2 threads (old DAW setting) | Full L2, 8 threads | Stepped: L1 root first audio | Stepped: full L2 after root |
+|---|---|---|---|---|---|
+| wtc_studio_11ch_24_96.upa (11 ch, 96 kHz) | 112 ms | 74.2 ms -> **63.8 ms** | 44.7 ms -> **35.3 ms** | **19.4 ms** | 24.8 ms |
+| spatial_orbit_demo.upa (12 ch, 48 kHz) | 57 ms | 35.4 ms -> **31.4 ms** | 20.0 ms -> 21.7 ms (same within noise) | **7.5 ms** | 15.1 ms |
+
+Host-observed numbers through the real CLAP plugin (block 128, real-time paced, seek in All mode): wtc seek first audio dropped from **37.3 ms (strict, multi-threaded) to 22.7 ms (stepped)**, and the output is bit-exact full Level 2 from 81 ms. Orbit dropped from 18.7 ms to **8.0 ms**, bit-exact full Level 2 from 67 ms. Before 1.2.1, the plugin used 2 decode threads and the wtc seek resume was ~150 ms. Live WASM player (Node, per segment): root 22.6 ms SIMD / 69.4 ms baseline on wtc, 7.6 / 13.4 ms on orbit. Before, playback waited for the whole Level 2 decode (~1.2 s SIMD / ~3.6 s baseline on wtc).
+
 ## Build
 
 ```sh

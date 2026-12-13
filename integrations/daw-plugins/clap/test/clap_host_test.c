@@ -5,6 +5,10 @@
  *   phase A  Level 1 root on the main port        (bit-exact float compare)
  *   phase B  switch Monitor -> All (param event)    (bed port, bit-exact after re-lock)
  *   phase C  host transport jump (seek) + gain -6.02 dB (re-lock exact, then gain ratio check)
+ * (phases A-C run with "Stepped Start" OFF = strict full-branch bit-exact mode)
+ * plus a stepped-start test (v1.2.1): start + host seek in All mode with Stepped Start ON vs OFF -> host-observed
+ * time-to-first-audio, Level 1 root bit-exact before promotion, click-free equal-power crossfade, full Level 2 bed
+ * bit-exact after promotion, 0 audio-thread allocations,
  * plus: per-call process() time, heap allocations on the audio thread (malloc interposed), read-only spatial
  * parameter events, state save/load round trip.
  *   clap_host_test UnderPressurePlayer.clap file.upa [file2.upa ...]
@@ -64,6 +68,65 @@ static float *decode_ref(const char *path, int all, uint32_t *nout, UpaStreamInf
     free(seg); upa_stream_close(s); return ref;
 }
 
+#define P_STEP_ID (4 + 3 * 8) /* "Stepped Start" */
+
+/* Stepped start test: All mode, B = 128, real-time paced. Start at 0, play 1.5 s, host jump to 55% + 101, play 1.5 s.
+   Returns failures; prints host-observed time-to-first-audio and promotion latency for start and seek. */
+static int stepped_test(const clap_plugin_factory_t *fac, const clap_plugin_descriptor_t *d, const char *path, int stepped,
+                        const float *rroot, const float *rall, uint32_t na, const UpaStreamInfo *info, double res[4]) {
+    const uint32_t B = 128; const double sr = info->sample_rate; int fails = 0;
+    const clap_plugin_t *pl = fac->create_plugin(fac, &k_host, d->id); pl->init(pl);
+    const upa_clap_plugin_file_t *fx = pl->get_extension(pl, UPA_CLAP_EXT_FILE);
+    float *mb[2], *bb[16]; for (int c = 0; c < 2; c++) mb[c] = calloc(B, sizeof(float)); for (int c = 0; c < 16; c++) bb[c] = calloc(B, sizeof(float));
+    clap_audio_buffer_t outs[2]; memset(outs, 0, sizeof outs); outs[0].data32 = mb; outs[0].channel_count = 2; outs[1].data32 = bb; outs[1].channel_count = 16;
+    InEv iev; OutEv oev; memset(&oev, 0, sizeof oev); clap_input_events_t in = { &iev, in_size, in_get }; clap_output_events_t out = { &oev, out_push };
+    clap_event_transport_t tr; memset(&tr, 0, sizeof tr); tr.header.size = sizeof tr; tr.header.space_id = CLAP_CORE_EVENT_SPACE_ID; tr.header.type = CLAP_EVENT_TRANSPORT;
+    tr.flags = CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING; tr.tempo = 120;
+    clap_process_t pr; memset(&pr, 0, sizeof pr); pr.frames_count = B; pr.transport = &tr; pr.audio_outputs = outs; pr.audio_outputs_count = 2; pr.in_events = &in; pr.out_events = &out;
+    /* set mode + stepped BEFORE load so the very first start is a stepped start in All mode */
+    iev.n = 0; param(&iev, 1, 1.0); param(&iev, P_STEP_ID, stepped ? 1.0 : 0.0);
+    const clap_plugin_params_t *px = pl->get_extension(pl, CLAP_EXT_PARAMS); px->flush(pl, &in, &out);
+    if (!pl->activate(pl, sr, 1, B) || !pl->start_processing(pl)) { printf("activate failed\n"); return 1; }
+    const uint64_t starts[2] = { 0, (uint64_t)(info->total_samples * 0.55) + 101 };
+    unsigned long allocs0 = g_rt_allocs;
+    for (int k = 0; k < 2; k++) {
+        if (k == 0) { if (!fx->load(pl, path)) { printf("load failed\n"); return 1; } }
+        uint64_t hs = starts[k], end = hs + (uint64_t)(1.5 * sr); long first = -1, exact_from = -1, blk = 0;
+        unsigned long root_ok = 0, root_bad = 0, full_ok = 0, full_bad = 0; double max_step = 0, ref_step = 0; float prev[16] = { 0 }; int have_prev = 0;
+        uint64_t t_next = now_ns(); const uint64_t blk_ns = (uint64_t)(1e9 * B / sr);
+        for (; hs + B <= end && hs + B <= info->total_samples; hs += B, blk++) {
+            iev.n = 0; tr.song_pos_seconds = (clap_sectime)llround((double)hs / sr * (double)CLAP_SECTIME_FACTOR); pr.steady_time = (int64_t)hs;
+            sleep_until(t_next); t_next += blk_ns;
+            g_rt = 1; pl->process(pl, &pr); g_rt = 0;
+            int silent = 1; for (uint32_t c = 0; c < na && silent; c++) for (uint32_t t = 0; t < B; t++) if (bb[c][t] != 0.0f) { silent = 0; break; }
+            if (silent && first < 0) continue;
+            if (first < 0) first = blk;
+            int is_full = 1, is_root = 1;
+            for (uint32_t t = 0; t < B; t++) for (uint32_t c = 0; c < na; c++) {
+                float v = bb[c][t], rf = rall[(hs + t) * na + c], rr = c < 2 ? rroot[(hs + t) * 2 + c] : 0.0f;
+                if (v != rf) { is_full = 0; } if (v != rr) { is_root = 0; }
+                if (have_prev || t) { float pv = t ? bb[c][t - 1] : prev[c]; double st = fabs((double)v - pv); if (st > max_step) max_step = st;
+                    double a = fabs((double)rf - (t ? rall[(hs + t - 1) * na + c] : rall[(hs + t - 1) * na + c])); double b = c < 2 ? fabs((double)rr - rroot[(hs + t - 1) * 2 + c]) : 0;
+                    if (a + b > ref_step) ref_step = a + b; } }
+            for (uint32_t c = 0; c < na; c++) { prev[c] = bb[c][B - 1]; } have_prev = 1;
+            if (is_full) { full_ok++; if (exact_from < 0) exact_from = blk; } else if (exact_from >= 0) full_bad++;
+            if (exact_from < 0) { if (is_root) root_ok++; else root_bad++; }
+        }
+        double ttfa = first < 0 ? -1 : 1000.0 * first * B / sr, prom = exact_from < 0 ? -1 : 1000.0 * exact_from * B / sr;
+        res[2 * k] = ttfa; res[2 * k + 1] = prom;
+        int clickfree = max_step <= ref_step * 1.0001 + 1e-6;
+        printf("   %-8s %-5s first audio after %5.1f ms (%2ld blk), full L2 bit-exact from %6.1f ms; pre-promotion blocks root-exact %lu, crossfade %lu; bit-exact after: %lu/%lu; max step %.4f <= bound %.4f %s\n",
+            stepped ? "stepped" : "strict", k ? "seek" : "start", ttfa, first, prom, root_ok, root_bad, full_ok, full_ok + full_bad, max_step, ref_step, clickfree ? "(click-free)" : "(CLICK)");
+        if (first < 0 || exact_from < 0 || full_bad || !clickfree) fails++;
+        if (stepped && ((double)root_bad > 15e-3 * sr / B + 2 || !root_ok || first >= exact_from)) fails++;   /* root-exact first, then only the ~15 ms crossfade */
+        if (!stepped && root_ok + root_bad) fails++;                      /* strict: full bed from the first sample */
+    }
+    unsigned long allocs = g_rt_allocs - allocs0; printf("   %-8s audio-thread heap allocs: %lu\n", stepped ? "stepped" : "strict", allocs); if (allocs) fails++;
+    pl->stop_processing(pl); pl->deactivate(pl); pl->destroy(pl);
+    for (int c = 0; c < 2; c++) { free(mb[c]); } for (int c = 0; c < 16; c++) { free(bb[c]); }
+    return fails;
+}
+
 typedef struct { unsigned long blocks, checked, mismatched, silent, nonzero_samples; double max_ns, sum_ns; unsigned long relock_blocks; } Phase;
 
 int main(int argc, char **argv) {
@@ -114,6 +177,7 @@ int main(int argc, char **argv) {
                 if (phase == 2) hs = seek_to, end = hs + lens[phase];
                 for (; hs + B <= end && hs + B <= info.total_samples; hs += B) {
                     iev.n = 0;
+                    if (phase == 0 && P->blocks == 0) param(&iev, P_STEP_ID, 0.0); /* strict full-branch mode */
                     if (phase == 1 && P->blocks == 0) param(&iev, 1 /* Monitor */, 1.0);
                     if (phase == 2 && relocked && after == 20) param(&iev, 0 /* Gain */, -6.0206);
                     tr.song_pos_seconds = (clap_sectime)llround((double)hs / sr * (double)CLAP_SECTIME_FACTOR);
@@ -162,6 +226,10 @@ int main(int argc, char **argv) {
             }
             pl->destroy(pl); for (int c = 0; c < 2; c++) free(mb[c]); for (int c = 0; c < 16; c++) free(bb[c]);
         }
+        { double rs[4], rt[4]; printf("-- stepped start (All mode, block 128, real-time paced) --\n");
+          fails += stepped_test(fac, d, argv[fi], 0, rroot, rall, na, &info, rt);
+          fails += stepped_test(fac, d, argv[fi], 1, rroot, rall, na, &info, rs);
+          printf("   time-to-first-audio: start %.1f -> %.1f ms, seek %.1f -> %.1f ms (strict -> stepped); stepped promotion to full L2 at %.1f / %.1f ms\n", rt[0], rs[0], rt[2], rs[2], rs[1], rs[3]); }
         free(rroot); free(rall);
     }
     entry->deinit(); dlclose(so);

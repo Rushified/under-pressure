@@ -66,3 +66,19 @@ loaded build/UnderPressurePlayer.clap: CLAP 1.2.11, plugin "Under Pressure Playe
 
 ALL CLAP HOST TESTS PASSED (0 failure(s))
 ```
+
+## v1.2.1 stepped starts + multi-threaded seek (Dec 12, 2026, Linux, 8 cores)
+
+make test ran the existing phases A-C in strict mode (Stepped Start off), all bit-exact, 0 audio-thread allocations. It also ran the new stepped-start test (All mode, block 128, real-time paced) on both demo files:
+
+| File | Seek first audio, strict | Seek first audio, stepped | Full L2 bit-exact from (stepped) | Click-free | Audio-thread allocs |
+|---|---|---|---|---|---|
+| wtc_studio_11ch_24_96.upa (96 kHz) | 37.3 ms | **22.7 ms** | 81.3 ms (start: 80.0 ms) | yes (max step <= ref bound) | 0 |
+| spatial_orbit_demo.upa (48 kHz) | 18.7 ms | **8.0 ms** | 66.7 ms (start: 53.3 ms) | yes | 0 |
+
+Checks:
+- Before promotion, the output is the Level 1 root, bit-exact.
+- The crossfade lasts 12-13 blocks at 96 kHz and 6-7 at 48 kHz (15 ms).
+- After promotion, every block is bit-exact against the full Level 2 reference.
+- In strict mode, every block is full Level 2, bit-exact from the first sample.
+- The start case shows 0 ms because load pre-buffers before the first process() call.

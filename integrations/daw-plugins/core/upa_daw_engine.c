@@ -14,7 +14,7 @@ typedef struct Track { int32_t channel; char name[64]; uint32_t n; float *az, *e
 
 struct UpaDawEngine {
     UpaStream *s; UpaStreamInfo info; uint32_t stride, n_all; int32_t sel_all[UPA_DAW_MAX_OUT];
-    float *ring_mem, *dec, *stage, *scratch; size_t dec_cap; uint32_t max_frames; UpaRtRing ring;
+    float *ring_mem, *dec, *stage, *scratch, *rootbuf; _Atomic int stepped; _Atomic uint64_t first_ns, promote_ns, promotions, full_est_ns; size_t dec_cap; uint32_t max_frames; UpaRtRing ring;
     pthread_t th; int th_started; char path[1024]; char err[256];
     /* audio thread -> reader */
     _Atomic uint64_t req_gen, req_pos; _Atomic int req_mode, stop;
@@ -59,6 +59,8 @@ static void parse_spatial(UpaDawEngine *e, const char *j, size_t len) {
 /* ---------- reader thread ---------- */
 static void *reader_main(void *arg) {
     UpaDawEngine *e = arg; uint64_t gen = 0, pos = 0; int mode = 0; size_t off = 0, len = 0;
+    int step = 0, first_done = 1; uint32_t xseg = 0, xoff = 0; uint64_t t_req = 0; /* step: 0 off, 1 root phase, 2 promote */
+    const uint32_t xf = (uint32_t)((uint64_t)e->info.sample_rate * UPA_DAW_XFADE_MS / 1000) | 1u;
     const uint32_t segsz = e->info.segment_samples, S = e->stride; const int32_t root[1] = { UPA_SEL_ROOT };
     while (!atomic_load_explicit(&e->stop, memory_order_acquire)) {
         uint64_t g = atomic_load_explicit(&e->req_gen, memory_order_acquire);
@@ -66,8 +68,39 @@ static void *reader_main(void *arg) {
             gen = g; pos = atomic_load_explicit(&e->req_pos, memory_order_acquire); mode = atomic_load_explicit(&e->req_mode, memory_order_acquire);
             off = len = 0; atomic_store_explicit(&e->eof, 0, memory_order_release);
             atomic_store_explicit(&e->flush_at, upa_rt_ring_write_index(&e->ring), memory_order_release);
-            atomic_store_explicit(&e->ack_ns, now_ns(), memory_order_release);
+            t_req = now_ns(); first_done = 0;
+            step = (mode == UPA_MON_ALL && e->n_all > 2 && atomic_load_explicit(&e->stepped, memory_order_relaxed)) ? 1 : 0;
+            atomic_store_explicit(&e->ack_ns, t_req, memory_order_release);
             atomic_store_explicit(&e->ack_gen, g, memory_order_release);
+        }
+        if (off == len && step && pos < e->info.total_samples) {
+            if (step == 1) {   /* Level 1 root of the target segment first -> instant audio */
+                uint32_t seg = (uint32_t)(pos / segsz), inner = (uint32_t)(pos % segsz); uint64_t got = 0, t0 = now_ns();
+                if (upa_stream_decode_segment_f32(e->s, seg, root, 1, e->rootbuf, (size_t)segsz * 2, &got) || got <= inner) { step = 0; continue; }
+                uint64_t rdt = now_ns() - t0, est = atomic_load(&e->full_est_ns); if (est < 3 * rdt / 2) est = 3 * rdt / 2;
+                uint64_t want = (3 * est / 2 + 20000000ull) * e->info.sample_rate / 1000000000ull, rem = got - inner;
+                uint64_t P = want < rem ? want : rem;
+                for (uint64_t t = 0; t < P; t++) for (uint32_t c = 0; c < S; c++) e->stage[t * S + c] = c < 2 ? e->rootbuf[(inner + t) * 2 + c] : 0.0f;
+                len = (size_t)P * S; off = 0; pos = (uint64_t)seg * segsz + inner + P;
+                if (P < rem) { step = 2; xseg = seg; xoff = (uint32_t)(inner + P); }
+                else if (pos >= e->info.total_samples) step = 0;   /* root phase continues into the next segment */
+                atomic_fetch_add(&e->segs, 1); atomic_store(&e->bytes_read, upa_stream_bytes_read(e->s));
+            } else {           /* full Level 2 bed (parallel, reuses the cached root) + equal-power crossfade */
+                uint64_t got = 0, t0 = now_ns(); const uint32_t nout = e->n_all;
+                if (upa_stream_decode_segment_f32(e->s, xseg, e->sel_all, e->n_all, e->dec, e->dec_cap, &got)) {
+                    snprintf(e->err, sizeof e->err, "segment %u: %s", xseg, upa_stream_last_error()); atomic_store_explicit(&e->eof, 1, memory_order_release); step = 0; nap_ms(5); continue; }
+                uint64_t dt = now_ns() - t0; atomic_store(&e->full_est_ns, dt); if (dt > atomic_load(&e->max_dec_ns)) atomic_store(&e->max_dec_ns, dt);
+                for (uint64_t t = xoff; t < got; t++) { uint64_t k = t - xoff;
+                    float gi = 1.0f, go = 0.0f; if (k < xf) { float x = ((float)k + 0.5f) / (float)xf; gi = sinf(x * 1.57079632679f); go = cosf(x * 1.57079632679f); }
+                    for (uint32_t c = 0; c < S; c++) { float v = c < nout ? e->dec[t * nout + c] : 0.0f;
+                        if (k < xf) v = v * gi + (c < 2 ? e->rootbuf[t * 2 + c] : 0.0f) * go;
+                        e->stage[k * S + c] = v; } }
+                len = (size_t)(got - xoff) * S; off = 0; pos = (uint64_t)xseg * segsz + got; step = 0;
+                atomic_fetch_add(&e->segs, 1); atomic_store(&e->bytes_read, upa_stream_bytes_read(e->s));
+                atomic_fetch_add(&e->promotions, 1); atomic_store(&e->promote_ns, now_ns() - t_req);
+            }
+            if (!first_done) { first_done = 1; atomic_store(&e->first_ns, now_ns() - t_req); }
+            continue;
         }
         if (off == len) {
             if (pos >= e->info.total_samples) { atomic_store_explicit(&e->eof, 1, memory_order_release); nap_ms(2); continue; }
@@ -80,6 +113,7 @@ static void *reader_main(void *arg) {
             for (uint64_t t = inner; t < got; t++) for (uint32_t c = 0; c < S; c++)
                 e->stage[(t - inner) * S + c] = c < nout ? e->dec[t * nout + c] : 0.0f;
             len = (size_t)(got - inner) * S; off = 0; pos = (uint64_t)seg * segsz + got;
+            if (!first_done) { first_done = 1; atomic_store(&e->first_ns, now_ns() - t_req); }
             /* A seek that lands near the end of a segment leaves only a short tail; decode the next segment too before
                publishing, so the following decode never races playback (heavier v1.1 LMS segments take ~50-90 ms). */
             if (got - inner < segsz / 4 && got == segsz && pos < e->info.total_samples) {
@@ -105,7 +139,7 @@ static void *reader_main(void *arg) {
 /* ---------- main thread API ---------- */
 UpaDawEngine *upa_daw_create(void) {
     UpaDawEngine *e = calloc(1, sizeof *e); if (!e) return NULL;
-    e->gain_cur = 1.0f; atomic_store(&e->gain_tgt, 1.0f); return e;
+    e->gain_cur = 1.0f; atomic_store(&e->gain_tgt, 1.0f); atomic_store(&e->stepped, 1); return e;
 }
 const char *upa_daw_last_error(const UpaDawEngine *e) { return e->err; }
 int upa_daw_loaded(const UpaDawEngine *e) { return e->s != NULL; }
@@ -129,10 +163,10 @@ static void request(UpaDawEngine *e, uint64_t pos, int mode) {
 void upa_daw_unload(UpaDawEngine *e) {
     if (e->th_started) { atomic_store(&e->stop, 1); pthread_join(e->th, NULL); e->th_started = 0; }
     if (e->s) upa_stream_close(e->s);
-    free(e->ring_mem); free(e->dec); free(e->stage);
+    free(e->ring_mem); free(e->dec); free(e->stage); free(e->rootbuf);
     for (int i = 0; i < e->nobj; i++) { free(e->obj[i].az); free(e->obj[i].el); free(e->obj[i].dist); free(e->obj[i].gain); }
-    float *scratch = e->scratch; uint32_t mf = e->max_frames; float g = e->gain_cur;
-    UpaDawEngine z; memset(&z, 0, sizeof z); *e = z; e->scratch = scratch; e->max_frames = mf; e->gain_cur = g; atomic_store(&e->gain_tgt, g);
+    float *scratch = e->scratch; uint32_t mf = e->max_frames; float g = e->gain_cur; int st = atomic_load(&e->stepped);
+    UpaDawEngine z; memset(&z, 0, sizeof z); *e = z; e->scratch = scratch; e->max_frames = mf; e->gain_cur = g; atomic_store(&e->gain_tgt, g); atomic_store(&e->stepped, st);
 }
 void upa_daw_destroy(UpaDawEngine *e) { if (!e) return; upa_daw_unload(e); free(e->scratch); free(e); }
 
@@ -146,7 +180,7 @@ int upa_daw_load(UpaDawEngine *e, const char *path, UpaMonitorMode mode) {
     upa_daw_unload(e);
     UpaStream *s = upa_stream_open(path);
     if (!s) { snprintf(e->err, sizeof e->err, "%s", upa_stream_last_error()); return -1; }
-    e->s = s; upa_stream_info(s, &e->info); upa_stream_set_threads(s, 2);
+    e->s = s; upa_stream_info(s, &e->info); upa_stream_set_threads(s, 0); /* all cores: Level 2 chains of a segment decode in parallel */
     snprintf(e->path, sizeof e->path, "%s", path);
     e->n_all = e->info.channels < UPA_DAW_MAX_OUT ? e->info.channels : UPA_DAW_MAX_OUT;
     for (uint32_t c = 0; c < e->n_all; c++) e->sel_all[c] = (int32_t)c;
@@ -154,7 +188,8 @@ int upa_daw_load(UpaDawEngine *e, const char *path, UpaMonitorMode mode) {
     uint64_t seg = e->info.segment_samples, cap = pow2_at_least(seg * e->stride);
     e->dec_cap = (size_t)seg * (e->stride > 2 ? e->stride : 2);
     e->dec = malloc(e->dec_cap * sizeof(float)); e->stage = malloc(2 * seg * e->stride * sizeof(float)); /* up to 2 segments after a late seek */ e->ring_mem = malloc(cap * sizeof(float));
-    if (!e->dec || !e->stage || !e->ring_mem || upa_rt_ring_init(&e->ring, e->ring_mem, cap)) { snprintf(e->err, sizeof e->err, "out of memory"); upa_daw_unload(e); return -1; }
+    e->rootbuf = malloc((size_t)seg * 2 * sizeof(float));
+    if (!e->rootbuf || !e->dec || !e->stage || !e->ring_mem || upa_rt_ring_init(&e->ring, e->ring_mem, cap)) { snprintf(e->err, sizeof e->err, "out of memory"); upa_daw_unload(e); return -1; }
     size_t jl = 0; const char *j = e->info.has_spatial ? upa_stream_spatial_json(s, &jl) : NULL;
     if (j) parse_spatial(e, j, jl);
     request(e, 0, mode);
@@ -180,11 +215,16 @@ void upa_daw_stats(const UpaDawEngine *e, UpaDawStats *o) {
     o->pending_seek_blocks = atomic_load(&((UpaDawEngine *)e)->pending_blocks);
     o->max_segment_decode_ms = atomic_load(&((UpaDawEngine *)e)->max_dec_ns) / 1e6;
     o->last_seek_service_ms = atomic_load(&((UpaDawEngine *)e)->last_seek_ns) / 1e6;
+    o->last_first_audio_ms = atomic_load(&((UpaDawEngine *)e)->first_ns) / 1e6;
+    o->last_promote_ms = atomic_load(&((UpaDawEngine *)e)->promote_ns) / 1e6;
+    o->promotions = atomic_load(&((UpaDawEngine *)e)->promotions);
 }
 
 /* ---------- audio thread ---------- */
 void upa_daw_seek(UpaDawEngine *e, uint64_t sample) { if (e->s) request(e, sample, e->mode); }
 void upa_daw_set_mode(UpaDawEngine *e, UpaMonitorMode m) { if (e->s && (int)m != e->mode) request(e, e->play_pos, (int)m); else e->mode = (int)m; }
+void upa_daw_set_stepped_start(UpaDawEngine *e, int on) { atomic_store_explicit(&e->stepped, on ? 1 : 0, memory_order_relaxed); }
+int upa_daw_stepped_start(const UpaDawEngine *e) { return atomic_load_explicit(&((UpaDawEngine *)e)->stepped, memory_order_relaxed); }
 UpaMonitorMode upa_daw_mode(const UpaDawEngine *e) { return (UpaMonitorMode)e->mode; }
 void upa_daw_set_gain_db(UpaDawEngine *e, float db) { atomic_store_explicit(&e->gain_tgt, db <= -120.0f ? 0.0f : powf(10.0f, db / 20.0f), memory_order_relaxed); }
 uint64_t upa_daw_position(const UpaDawEngine *e) { return e->play_pos; }

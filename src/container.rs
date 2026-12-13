@@ -298,7 +298,25 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sel { Root, Ch(u16) }
+#[derive(Clone, Debug, PartialEq)]
 pub enum Chan { I(Vec<i64>), F(Vec<u32>) }
+enum Task { Root(Option<(Chan, Chan)>), Br(Chan) }
+/// Frame-by-frame progress of one segment's root chain, shared with the Level 2 chains it predicts.
+struct RootProgress { frames: Vec<std::sync::OnceLock<(Vec<i64>, Vec<i64>)>>, st: std::sync::Mutex<(usize, bool)>, cv: std::sync::Condvar }
+impl RootProgress {
+    fn new(nfr: usize) -> Self { RootProgress { frames: (0..nfr).map(|_| std::sync::OnceLock::new()).collect(), st: std::sync::Mutex::new((0, false)), cv: std::sync::Condvar::new() } }
+    fn publish(&self, fi: usize, a: Vec<i64>, b: Vec<i64>) { let _ = self.frames[fi].set((a, b)); let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); g.0 = g.0.max(fi + 1); drop(g); self.cv.notify_all(); }
+    fn fail(&self) { let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); g.1 = true; drop(g); self.cv.notify_all(); }
+    fn wait(&self, fi: usize) -> Result<&(Vec<i64>, Vec<i64>)> {
+        if let Some(x) = self.frames.get(fi).and_then(|f| f.get()) { return Ok(x); }
+        if fi >= self.frames.len() { return err("root frame index"); }
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        while g.0 <= fi && !g.1 { g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        drop(g); match self.frames[fi].get() { Some(x) => Ok(x), None => err("root chain failed") }
+    }
+}
+struct FailOnDrop<'a>(&'a RootProgress, bool);
+impl Drop for FailOnDrop<'_> { fn drop(&mut self) { if !self.1 { self.0.fail(); } } }
 #[derive(Debug, Default, Clone)]
 pub struct DecodeStats { pub bytes_read: u64, pub reads: u64, pub secs: f64, pub samples: u64, pub spatial_json: Option<String> }
 /// Caller-supplied random-access byte source (FFmpeg AVIOContext, VLC stream_t, HTTP Range reader, ...).
@@ -310,7 +328,9 @@ pub trait ReadAt: Send {
 enum Src { F(File), M(Vec<u8>), Io(Box<dyn ReadAt>), Pkt(Vec<u8>) }
 /// Index entry of one segment: (absolute offset of its first branch blob, per-branch (length, checksum)).
 pub type SegEntry = (u64, Vec<(u32, u32)>);
-pub struct UpaFile { f: Src, pub hdr: Header, pub file_len: u64, pub index: Vec<SegEntry>, pub bytes_read: u64, pub reads: u64, pkt_entry: Option<(usize, SegEntry)> }
+pub struct UpaFile { f: Src, pub hdr: Header, pub file_len: u64, pub index: Vec<SegEntry>, pub bytes_read: u64, pub reads: u64, pkt_entry: Option<(usize, SegEntry)>,
+    /// Pre-decoded (already checksum-verified) root of one segment, consumed by the next decode_range(); see set_root_hint().
+    root_hint: Option<(u32, Chan, Chan)> }
 impl UpaFile {
     pub fn open(path: &str) -> Result<UpaFile> {
         let f = File::open(path)?; let file_len = f.metadata()?.len();
@@ -326,10 +346,10 @@ impl UpaFile {
         let hl = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
         if hl < 12 || hl > header.len() { return err("bad header length"); }
         let hdr = Header::from_bytes(&header[..hl])?;
-        Ok(UpaFile { f: Src::Pkt(vec![]), hdr, file_len: 0, index: vec![], bytes_read: 0, reads: 0, pkt_entry: None })
+        Ok(UpaFile { f: Src::Pkt(vec![]), hdr, file_len: 0, index: vec![], bytes_read: 0, reads: 0, pkt_entry: None, root_hint: None })
     }
     fn with_src(f: Src, file_len: u64) -> Result<UpaFile> {
-        let mut u = UpaFile { f, hdr: Header::from_bytes(&[0u8; 0]).unwrap_or_else(|_| dummy_header()), file_len, index: vec![], bytes_read: 0, reads: 0, pkt_entry: None };
+        let mut u = UpaFile { f, hdr: Header::from_bytes(&[0u8; 0]).unwrap_or_else(|_| dummy_header()), file_len, index: vec![], bytes_read: 0, reads: 0, pkt_entry: None, root_hint: None };
         let h12 = u.read_at(0, 12)?; if &h12[0..4] != MAGIC { return err("not a .upa file"); }
         let hl = u32::from_le_bytes(h12[8..12].try_into().unwrap()) as usize;
         if hl < 12 || hl as u64 > file_len { return err("bad header length"); } let rest = u.read_at(12, hl - 12)?; let mut hb = h12; hb.extend(rest);
@@ -351,6 +371,11 @@ impl UpaFile {
                 let mut b = vec![0u8; len]; r.read_at(off, &mut b).map_err(|e| UpaError(format!("io: {}", e)))?; b } };
         self.bytes_read += len as u64; self.reads += 1; Ok(b)
     }
+    /// Stepped starts (v1.2.1): hand the next decode_range() the Level 1 root of segment seg that was already decoded
+    /// (e.g. by a root-only decode for instant first audio). The root's bytes are then not read again and its chain is
+    /// not re-decoded; the Level 2 chains are predicted from it exactly as before, so output stays bit-identical.
+    /// l / r must be the two root channels exactly as a Sel::Root decode of that segment returned them.
+    pub fn set_root_hint(&mut self, seg: u32, l: Chan, r: Chan) { self.root_hint = Some((seg, l, r)); }
     pub fn branch_of_channel(&self, c: u16) -> Option<usize> {
         if self.hdr.root_mode == ROOT_PAIR && (c == self.hdr.root_a || c == self.hdr.root_b) { return Some(0); }
         self.hdr.branches.iter().position(|b| b.kind == BR_CHANNEL && b.channel == c)
@@ -360,7 +385,7 @@ impl UpaFile {
     }
     /// Decode segments [seg_from, seg_to) only (1 s segments). Spatial leaves for those segments are returned as JSON only when the range is the whole file.
     pub fn decode_range(&mut self, sel: &[Sel], threads: usize, want_spatial: bool, seg_from: u32, seg_to: u32, sink: &mut dyn FnMut(u64, &[Chan]) -> Result<()>) -> Result<DecodeStats> {
-        let t0 = clock(); let b0 = self.bytes_read; let r0 = self.reads;
+        let t0 = clock(); let b0 = self.bytes_read; let r0 = self.reads; let hint = self.root_hint.take();
         let hdr = self.hdr.clone(); let nb = hdr.branches.len(); let seg = hdr.seg_samples(); let fs = hdr.frame_size as usize; let flt = hdr.format == FMT_F32;
         for s in sel { if let Sel::Ch(c) = s { if self.branch_of_channel(*c).is_none() { return err(format!("no such channel {}", c)); } } }
         let mut need = vec![false; nb];
@@ -390,41 +415,54 @@ impl UpaFile {
                 let mut offs = vec![0u64; nb]; let mut o = soff; for b in 0..nb { offs[b] = o; o += ent[b].0 as u64; }
                 let mut blobs: Vec<Option<Vec<u8>>> = vec![None; nb];
                 let mut b = 0;
+                let mut need = need.clone(); if matches!(&hint, Some((hs, _, _)) if *hs as usize == si) { need[0] = false; } // root supplied by set_root_hint()
                 while b < nb { if !need[b] { b += 1; continue; } let a = b; while b < nb && need[b] { b += 1; }
                     let len: u64 = (a..b).map(|k| ent[k].0 as u64).sum(); let data = self.read_at(offs[a], len as usize)?;
                     let mut p = 0; for k in a..b { let l = ent[k].0 as usize; blobs[k] = Some(data[p..p + l].to_vec()); p += l; } }
                 segs.push((si, st, cnt, nfr, ent, blobs));
             }
-            let segr = &segs; let splitr = &split;
-            let roots: Vec<Result<Option<(Chan, Chan)>>> = par_map(segs.len(), threads, |i| {
-                let (si, _, cnt, nfr, ent, blobs) = &segr[i]; if !need[0] { return Ok(None); }
-                let blob = blobs[0].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("root frame count"); }
-                let mut hs = vec![]; let (mut ca, mut cb) = (frame::Ctx::default(), frame::Ctx::default());
-                let (mut l, mut r) = if flt { (Chan::F(Vec::with_capacity(*cnt)), Chan::F(Vec::with_capacity(*cnt))) } else { (Chan::I(Vec::with_capacity(*cnt)), Chan::I(Vec::with_capacity(*cnt))) };
-                for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs);
-                    match (&mut l, &mut r) {
-                        (Chan::F(l), Chan::F(r)) => { let (a, b) = frame::decode_root_float(d, n)?; hs.push(h_f(h_f(H0, &a), &b)); l.extend(a); r.extend(b); }
-                        (Chan::I(l), Chan::I(r)) => { let (a, b) = frame::decode_root_int_ctx(d, n, &mut ca, &mut cb)?; hs.push(h_i(h_i(H0, &a), &b)); l.extend(a); r.extend(b); }
-                        _ => unreachable!() } }
-                if fold(&hs) != ent[0].1 { return err(format!("checksum mismatch: segment {} root", si)); }
-                Ok(Some((l, r)))
-            });
-            let roots: Vec<Option<(Chan, Chan)>> = roots.into_iter().collect::<Result<_>>()?;
-            let rootsr = &roots; let chbr = &chb; let nsg = segs.len();
-            let dec: Vec<Result<Chan>> = par_map(nsg * chb.len(), threads, |ti| {
-                let (i, bi) = (ti % nsg, ti / nsg); let (si, _, cnt, nfr, ent, blobs) = &segr[i]; let b = chbr[bi];
+            let segr = &segs; let splitr = &split; let nsg = segs.len(); let chbr = &chb;
+            // v1.2.1 multi-threaded segment decode: ONE task list - every segment's root chain first, then every Level 2
+            // channel chain. A root-predicted channel chain waits frame-by-frame on its segment's root progress instead of
+            // waiting for the whole root, so the root no longer sits serially in front of the Level 2 chains. Tasks are
+            // claimed in index order, so root tasks never wait (no deadlock, and threads = 1 / wasm32 runs them in order).
+            let use_rt = !flt && need[0];
+            let mut hints: Vec<Option<(Chan, Chan)>> = segs.iter().map(|sg| match &hint { Some((hs, l, r)) if *hs as usize == sg.0 => Some((l.clone(), r.clone())), _ => None }).collect();
+            let prog: Vec<RootProgress> = (0..nsg).map(|i| { let pg = RootProgress::new(segs[i].3);
+                if let Some((Chan::I(l), Chan::I(r))) = &hints[i] { if use_rt { for fi in 0..segs[i].3 { let a = fi * fs; let e = (a + fs).min(segs[i].2); pg.publish(fi, l[a..e].to_vec(), r[a..e].to_vec()); } } }
+                pg }).collect();
+            let progr = &prog; let hintsr = &hints;
+            let tasks: Vec<Result<Task>> = par_map(nsg + nsg * chb.len(), threads, |ti| -> Result<Task> {
+                if ti < nsg {
+                    let (si, _, cnt, nfr, ent, blobs) = &segr[ti]; if !need[0] || hintsr[ti].is_some() { return Ok(Task::Root(None)); }
+                    let pg = &progr[ti]; let mut guard = FailOnDrop(pg, false);
+                    let blob = blobs[0].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("root frame count"); }
+                    let mut hs = vec![]; let (mut ca, mut cb) = (frame::Ctx::default(), frame::Ctx::default());
+                    let (mut l, mut r) = if flt { (Chan::F(Vec::with_capacity(*cnt)), Chan::F(Vec::with_capacity(*cnt))) } else { (Chan::I(Vec::with_capacity(*cnt)), Chan::I(Vec::with_capacity(*cnt))) };
+                    for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs);
+                        match (&mut l, &mut r) {
+                            (Chan::F(l), Chan::F(r)) => { let (a, b) = frame::decode_root_float(d, n)?; hs.push(h_f(h_f(H0, &a), &b)); l.extend(a); r.extend(b); }
+                            (Chan::I(l), Chan::I(r)) => { let (a, b) = frame::decode_root_int_ctx(d, n, &mut ca, &mut cb)?; hs.push(h_i(h_i(H0, &a), &b)); l.extend_from_slice(&a); r.extend_from_slice(&b); if use_rt { pg.publish(fi, a, b); } }
+                            _ => unreachable!() } }
+                    if fold(&hs) != ent[0].1 { return err(format!("checksum mismatch: segment {} root", si)); }
+                    guard.1 = true; return Ok(Task::Root(Some((l, r))));
+                }
+                let k = ti - nsg; let (i, bi) = (k % nsg, k / nsg); let (si, _, cnt, nfr, ent, blobs) = &segr[i]; let b = chbr[bi];
                 let blob = blobs[b].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("frame count"); }
                 let mut ctx = frame::Ctx::default(); let mut hs = vec![];
                 let mut acc = if flt { Chan::F(Vec::with_capacity(*cnt)) } else { Chan::I(Vec::with_capacity(*cnt)) };
                 for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs);
                     match &mut acc {
                         Chan::F(v) => { let x = frame::decode_float_frame_ctx(d, n, &mut ctx)?; hs.push(h_f(H0, &x)); v.extend(x); }
-                        Chan::I(v) => { let rt = match &rootsr[i] { Some((Chan::I(a), Chan::I(b))) => Some([&a[fi * fs..fi * fs + n], &b[fi * fs..fi * fs + n]]), _ => None };
+                        Chan::I(v) => { let rf = if use_rt { Some(progr[i].wait(fi)?) } else { None };
+                            let rt = rf.map(|f| { if f.0.len() != n { None } else { Some([&f.0[..], &f.1[..]]) } }).flatten();
+                            if use_rt && rt.is_none() { return err("root frame length"); }
                             let x = frame::decode_int_frame_ctx(d, n, rt, &mut ctx)?; hs.push(h_i(H0, &x)); v.extend(x); } } }
                 if fold(&hs) != ent[b].1 { return err(format!("checksum mismatch: segment {} branch {}", si, b)); }
-                Ok(acc)
+                Ok(Task::Br(acc))
             });
-            let mut dec: Vec<Option<Chan>> = dec.into_iter().map(|r| r.map(Some)).collect::<Result<_>>()?;
+            let mut roots: Vec<Option<(Chan, Chan)>> = Vec::with_capacity(nsg); let mut dec: Vec<Option<Chan>> = Vec::with_capacity(nsg * chb.len());
+            for (ti, t) in tasks.into_iter().enumerate() { match t? { Task::Root(x) => roots.push(if ti < nsg && hints[ti].is_some() { hints[ti].take() } else { x }), Task::Br(c) => dec.push(Some(c)) } }
             for (i, (si, st, cnt, _, ent, blobs)) in segs.iter().enumerate() {
             let (s, st, cnt) = (*si, *st, *cnt);
             let root = &roots[i];
