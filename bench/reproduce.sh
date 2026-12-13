@@ -10,8 +10,7 @@
 #   UPA=/path/to/upa bench/reproduce.sh   (default: target/release/upa, built if missing)
 #
 # Requirements: python3, curl, ffmpeg/ffprobe, flac, wavpack + wvunpack.
-# UPA reads 24-bit integer or 32-bit float WAV; 16-bit sources are zero-padded to 24-bit for UPA only (FLAC, WavPack
-# and ALAC get the native 16-bit PCM). Sizes are always % of the ORIGINAL PCM size.
+# Every codec (UPA 1.2.1 included) gets the native 16-/24-bit PCM. Sizes are always % of the ORIGINAL PCM size.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/.." && pwd)"
 TRACKS="all"
@@ -54,15 +53,12 @@ for r in rows:
     if md5 != r["md5"]: raise SystemExit(f"track {n}: MD5 mismatch {md5} != {r['md5']}")
     nat = os.path.join(W, "nat.wav"); sh(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0:a:0", "-c:a", "pcm_" + fmt] + BX + [nat]); os.remove(src)
     raw = nat + ".pcm"; sh(["ffmpeg", "-v", "error", "-y", "-i", nat, "-f", fmt, "-c:a", "pcm_" + fmt, raw]); ref = fhash(raw, "sha256"); pcm_bytes = os.path.getsize(raw); os.remove(raw)
-    u24, ref24 = nat, ref
-    if bits == 16:
-        u24 = os.path.join(W, "u24.wav"); sh(["ffmpeg", "-v", "error", "-y", "-i", nat, "-c:a", "pcm_s24le"] + BX + [u24]); ref24 = pcm_sha(u24, "s24le")[0]
     row = {"track": n, "title": r["title"], "genre": r["genre"], "complexity": r["complexity_tier"], "channels": nch, "bits": bits, "sample_rate": r["sample_rate_hz"], "pcm_bytes": pcm_bytes}
     for c in codecs:
         enc = os.path.join(W, "x_" + c + "." + {"flac8": "flac", "wv_hhx6": "wv", "alac": "m4a"}.get(c, "upa")); dec = os.path.join(W, "d_" + c + ".wav")
         try:
             if c.startswith("upa"):
-                te, _ = sh([UPA, "encode", u24, enc, "--level", c.split("_")[1]]); td, _ = sh([UPA, "decode", enc, dec]); want, f = ref24, "s24le"
+                te, _ = sh([UPA, "encode", nat, enc, "--level", c.split("_")[1]]); td, _ = sh([UPA, "decode", enc, dec]); want, f = ref, fmt
             elif c == "flac8":
                 if nch > 8: raise RuntimeError("FLAC supports at most 8 channels")
                 te, _ = sh(["flac", "-8", "-f", "-s", "-o", enc, nat]); td, _ = sh(["flac", "-d", "-f", "-s", "-o", dec, enc]); want, f = ref, fmt
@@ -78,7 +74,7 @@ for r in rows:
             print(f"    {c:<12} skipped: {note}", flush=True)
         for p in (enc, dec):
             if os.path.exists(p): os.remove(p)
-    for p in {nat, u24}:
+    for p in {nat}:
         if os.path.exists(p): os.remove(p)
     res.append(row)
 cols = list(dict.fromkeys(k for r in res for k in r))
