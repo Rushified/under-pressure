@@ -142,18 +142,26 @@ Output is interleaved packed little-endian PCM exactly as in a WAV data chunk (3
 ## Project layout
 
 ```
-libunderpressure/        this repository: codec (src/), CLI (src/bin/upa.rs), C header (include/), tests/, ctest/,
-                         wasm/ (wasm32 decoder bindings), docs/ (live player, GitHub Pages), tools/ (sample generators)
-integrations/
+libunderpressure/        this repository (repo root): codec (src/), CLI (src/bin/upa.rs), C header (include/), tests/,
+                         ctest/, wasm/ (wasm32 decoder bindings), docs/ (live player, GitHub Pages), tools/ (sample generators)
+integrations/            (in this repo)
   ffmpeg/                libavformat demuxer + libavcodec decoder, patch, test/run_tests.sh (native streaming ABI)
   vlc/                   VLC 3.0 demux plugin, test/run_tests.sh
   daw-plugins/           shared engine + CLAP plugin (Linux harness: make test), VST3 and AU wrappers
-sdk/
+sdk/                     (in this repo) Cargo workspace; libunderpressure = { path = ".." }
   rust/                  idiomatic Rust SDK (underpressure-sdk), selective per-segment streaming
   c/                     C SDK (libunderpressure_sdk) with examples and run_tests.sh
 ```
 
-`integrations/` and `sdk/` build against this library by relative path (`../libunderpressure`).
+`integrations/` and `sdk/` live inside this repository and build against the repo root by relative path (`../..` from `integrations/<name>` and `sdk/c`, `..` from the `sdk/` workspace). Their build outputs (`target/`, `build/`, `sdk/c/bin/`, `*.a`, `*.so`, `*.clap`) and fetched third-party trees (FFmpeg/VLC sources, VST3 SDK) are git-ignored; only the MIT CLAP 1.2.11 headers are vendored. Every suite runs from the repo root:
+
+```sh
+cargo test --release && gcc -Iinclude ctest/test.c target/release/libunderpressure.a -lpthread -ldl -lm -o ctest/test_c && ctest/test_c
+(cd sdk && cargo test --release --workspace) && make -C sdk/c test
+make -C integrations/daw-plugins test
+FFSRC=/path/to/ffmpeg-7.1 integrations/ffmpeg/test/run_tests.sh
+integrations/vlc/test/run_tests.sh
+```
 
 ## Live player
 

@@ -1,0 +1,15 @@
+# pkg-config template for libunderpressure.  Generate with:  sed -e "s|@prefix@|/usr/local|" -e "s|@VERSION@|0.2.0|" underpressure.pc.in > underpressure.pc
+prefix=@prefix@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: underpressure
+Description: Under Pressure (.upa) lossless 3-level tree audio codec
+URL: https://github.com/Rushified/under-pressure
+Version: @VERSION@
+Requires:
+Libs: -L${libdir} -lunderpressure
+# Rust staticlib needs the platform runtime libs when linked statically
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

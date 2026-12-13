@@ -1,0 +1,7 @@
+/* Export only VLC's plugin entry points; keep libunderpressure and the bridge private. */
+{
+  global:
+    vlc_entry*;
+  local:
+    *;
+};

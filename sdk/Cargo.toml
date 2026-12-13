@@ -1,0 +1,21 @@
+# Under Pressure SDK workspace: the idiomatic Rust SDK and the C ABI (libunderpressure_sdk) built on it.
+# libunderpressure is referenced as a path dependency, so the SDK always tracks the codec in this repo.
+# (The workspace target dir is sdk/target; nothing is ever written into the repo-root target/.)
+[workspace]
+resolver = "2"
+members = ["rust", "c/native"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Rushified/under-pressure"
+
+[workspace.dependencies]
+libunderpressure = { path = ".." }
+underpressure-sdk = { path = "rust" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

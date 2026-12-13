@@ -2,3 +2,31 @@ target/
 wasm/target/
 *.wav
 ctest/test_c
+
+# ---- build outputs (root, integrations/, sdk/) ----
+**/target/
+**/build/
+**/cmake-build*/
+sdk/c/bin/
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.o
+*.obj
+*.clap
+*.vst3
+*.component
+*.pc
+# test temp output
+*.upa.tmp
+*.pcm
+*.raw
+/tmp/
+# third-party source trees fetched for local builds (FFmpeg / VLC / VST3 SDK); CLAP headers are vendored
+integrations/ffmpeg/ffmpeg-*/
+integrations/ffmpeg/*.tar.*
+integrations/vlc/vlc-*/
+integrations/daw-plugins/vst3sdk/

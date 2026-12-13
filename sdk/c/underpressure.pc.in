@@ -1,0 +1,15 @@
+# pkg-config for the Under Pressure SDK (libunderpressure_sdk: v0.1 ABI + streaming SDK API).
+# CMake generates this on install; by hand:  sed -e "s|@prefix@|/usr/local|" -e "s|@VERSION@|0.2.0|" underpressure.pc.in > underpressure.pc
+prefix=@prefix@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: underpressure
+Description: Under Pressure (.upa) lossless 3-level tree audio codec - streaming C SDK
+URL: https://github.com/Rushified/under-pressure
+Version: @VERSION@
+Libs: -L${libdir} -lunderpressure_sdk
+# Rust staticlib needs the platform runtime libs when linked statically
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

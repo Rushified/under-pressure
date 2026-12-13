@@ -1,0 +1,13 @@
+[package]
+name = "underpressure-sdk"
+description = "Idiomatic streaming SDK for the Under Pressure (.upa) lossless tree audio codec: range-based selective decode, spatial scene parsing, real-time ring buffer and background player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "underpressure_sdk"
+
+[dependencies]
+libunderpressure.workspace = true

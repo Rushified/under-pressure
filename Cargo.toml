@@ -4,6 +4,7 @@ version = "1.1.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Under Pressure (.upa) v1 lossless tree audio codec: integer LPC + rANS, profile 0x01"
+exclude = ["integrations/", "sdk/", "docs/samples/*.wav"]
 
 [lib]
 name = "underpressure"
