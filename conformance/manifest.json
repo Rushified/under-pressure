@@ -1,18 +1,40 @@
 {
-  "format": "UPA1 / codec profile 0x02",
+  "format": "UPA1 / codec profile 0x03",
   "encoder": "libunderpressure 1.2.1 --level default",
   "hash": "sha256 of 'upa decode --raw' output (interleaved LE PCM)",
   "vectors": [
     {
-      "file": "vectors/mono_1ch_16in24_44k1.upa",
-      "description": "Mono, 16-bit content in 24-bit, 44.1 kHz (downmix root + 1 Level 2 branch)",
-      "channels": 1,
+      "file": "vectors/stereo_2ch_16_44k1.upa",
+      "description": "Native 16-bit stereo 44.1 kHz (format 3, pair root, wasted-LSB frames)",
+      "channels": 2,
+      "sample_rate": 44100,
+      "format": "int16",
+      "samples_per_channel": 11025,
+      "upa_bytes": 19398,
+      "upa_sha256": "43ca6f93c7672170a566d634c6f6dc89308af0b0cf8be6b70245a44d5984d45c",
+      "pcm_sha256": "630e05ecc0ee9419f8f1f0240dc737e1b730636ae5294146fbf16d1a30807cbe"
+    },
+    {
+      "file": "vectors/stereo_2ch_16in24_44k1.upa",
+      "description": "16-bit content zero-padded into 24-bit stereo (wasted-LSB shift k = 8)",
+      "channels": 2,
       "sample_rate": 44100,
       "format": "int24",
       "samples_per_channel": 11025,
-      "upa_bytes": 22808,
-      "upa_sha256": "4a165f0c57bfb9eff0d5defa01d6e7d98d427312bc077c6e54c5a583aa9e8063",
-      "pcm_sha256": "6d0ea7e65fa44f8b1a0d1d370891aea68759a4f8d615be8b8b5b2276d8fc41b5"
+      "upa_bytes": 19398,
+      "upa_sha256": "1fcfb8050261bb3b8ea501b7dc6aa2ea20337099b45cd8cbe095392f81b412d5",
+      "pcm_sha256": "4f164cd73a547a9a6b1190980e4cf18f67e838eaa2c4ffcc379527dbf388d21f"
+    },
+    {
+      "file": "vectors/mono_1ch_16_44k1.upa",
+      "description": "Native 16-bit mono 44.1 kHz (v1.2 mono root, no Level 2 branch)",
+      "channels": 1,
+      "sample_rate": 44100,
+      "format": "int16",
+      "samples_per_channel": 11025,
+      "upa_bytes": 9724,
+      "upa_sha256": "1da9cfe1cb876ae216e4198c5518b876dd8baf75bcabb272737f0f5b084e8f85",
+      "pcm_sha256": "a29cd4758ee10ccf3fcd93e209185373388315964dbf71f5a1c09fc60d6d7ccf"
     },
     {
       "file": "vectors/stereo_2ch_24_48k.upa",
@@ -22,7 +44,7 @@
       "format": "int24",
       "samples_per_channel": 12000,
       "upa_bytes": 44903,
-      "upa_sha256": "48574ae3334346142de15a4e8506017118465e1909dd16a7d14bb030c053d405",
+      "upa_sha256": "4b43bca53fee95d5c02ae3e18002764964006277515f7d8809307d541f3cb094",
       "pcm_sha256": "a335d892139cf2243555cfb7c74835e42f3538c6f17c028313ac03b724b20488"
     },
     {
@@ -33,7 +55,7 @@
       "format": "int24",
       "samples_per_channel": 12000,
       "upa_bytes": 181562,
-      "upa_sha256": "49f2021eeef0e9caa76eabed5c0ee114df6b6e7f70cebfa9c5938fc0e4b42e9e",
+      "upa_sha256": "c9a0105471916844545f794ed0f7fe4486732b866bc5c980469acac71b22e616",
       "pcm_sha256": "37daff461cd631fd2c9ed483eb50d9c9289f8f54eda6575dfd2f511d4871edda"
     },
     {
@@ -44,7 +66,7 @@
       "format": "int24",
       "samples_per_channel": 24000,
       "upa_bytes": 445177,
-      "upa_sha256": "26102a4e2dcde626baea515cfde4869c2411e6064a056bda6e5cdd8ebc142bae",
+      "upa_sha256": "44370698c96d99520f9d002319bd7d7344858df5d6eb5dde8f6d66951c9add05",
       "pcm_sha256": "cbee75d98f4a1cd89b3e6b54f81bc0fa34ddf420835ae81b4f643b7c48701b97"
     },
     {
@@ -55,7 +77,7 @@
       "format": "float32",
       "samples_per_channel": 12000,
       "upa_bytes": 167058,
-      "upa_sha256": "b024f6ca2b948c79006b384cfd43ba6cd1f9700f78e2cf82183c67090461c2ea",
+      "upa_sha256": "79f559590cecae6fb809df55529838f51b199c4cc7275935d611cc2847bdf133",
       "pcm_sha256": "4212feaa6e72ea8f2f249003a1504038ceaa6274af71668efaf30396efc00d83"
     }
   ]
