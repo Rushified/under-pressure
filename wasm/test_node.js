@@ -8,11 +8,13 @@ const fs = require('fs'); const os = require('os'); const path = require('path')
 const W = process.argv[2]; const U = process.env.UPA_CLI || path.resolve(__dirname, '../target/release/upa');
 const SAMPLES = path.resolve(__dirname, '../docs/samples');
 const cases = process.argv[3] ? JSON.parse(process.argv[3])
-  : ['wtc_studio_11ch_24_96.upa', 'spatial_orbit_demo.upa'].map(f => ({ upa: path.join(SAMPLES, f) }));
+  : ['wtc_studio_11ch_24_96.upa', 'spatial_orbit_demo.upa', 'cc0_open_goldberg_var4_24_96.upa', 'cc0_tampa_taiko_16_44k1.upa', 'cc0_loschoperationen_5_1_24_44k1.upa'].map(f => ({ upa: path.join(SAMPLES, f) }));
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'upa-node-')); let failed = 0;
-function wavInt24(path) { const b = fs.readFileSync(path); let i = 12, ch = 0, off = 0, len = 0;
-  while (i < b.length - 8) { const id = b.toString('latin1', i, i + 4), sz = b.readUInt32LE(i + 4); if (id === 'fmt ') ch = b.readUInt16LE(i + 10); if (id === 'data') { off = i + 8; len = sz; break; } i += 8 + sz + (sz & 1); }
-  return { ch, off, n: len / (3 * ch), b }; }
+function wavInt24(path) { const b = fs.readFileSync(path); let i = 12, ch = 0, off = 0, len = 0, bits = 24;
+  while (i < b.length - 8) { const id = b.toString('latin1', i, i + 4), sz = b.readUInt32LE(i + 4); if (id === 'fmt ') { ch = b.readUInt16LE(i + 10); bits = b.readUInt16LE(i + 22); } if (id === 'data') { off = i + 8; len = sz; break; } i += 8 + sz + (sz & 1); }
+  return { ch, off, n: len / ((bits / 8) * ch), b, bps: bits / 8 }; }
+// 16-bit WAVs (v1.2 FMT_INT16 sources / native decodes) compare at the decoder's 24-bit scale (x << 8)
+const smp = (w, idx) => w.bps === 2 ? (w.b.readInt16LE(w.off + idx * 2) << 8) : s24(w.b, w.off + idx * 3);
 const s24 = (b, o) => { let v = b[o] | (b[o + 1] << 8) | (b[o + 2] << 16); return v >= 0x800000 ? v - 0x1000000 : v; };
 (async () => {
   const { instance } = await WebAssembly.instantiate(fs.readFileSync(W), {}); const X = instance.exports; const out = [];
@@ -31,7 +33,7 @@ const s24 = (b, o) => { let v = b[o] | (b[o + 1] << 8) | (b[o + 2] << 16); retur
         const t0 = performance.now(); const n = X.upa_decode_seg(mode, s); t += performance.now() - t0; if (n < 0) throw new Error(text(-n));
         const nc = X.upa_out_channels(); const o = new Float32Array(X.memory.buffer, X.upa_out_ptr(), n * nc);
         for (let k = 0; k < nc; k++) for (let j = 0; j < n; j++) { const v = Math.round(o[k * n + j] * 8388608); if (v) nz++; peak = Math.max(peak, Math.abs(o[k*n+j]));
-          const want = mode === 2 ? s24(src.b, src.off + ((pos + j) * src.ch + k) * 3) : s24(ref.b, ref.off + ((pos + j) * 2 + k) * 3); if (v !== want) mism++; }
+          const want = mode === 2 ? smp(src, (pos + j) * src.ch + k) : smp(ref, (pos + j) * 2 + k); if (v !== want) mism++; }
         pos += n; }
       const br = X.upa_bytes_read(); res['L' + mode] = { decode_ms: +t.toFixed(1), x_realtime: +(info.duration_s * 1000 / t).toFixed(1), bytes_read: br, pct_of_file: +(100 * br / buf.length).toFixed(2), samples: pos, mismatches: mism, nonzero_samples: nz, peak: +peak.toFixed(4) };
       if (mism) failed++;

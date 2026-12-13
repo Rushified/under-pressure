@@ -20,6 +20,9 @@
     <div class="tracks" id="tracks" role="radiogroup">
       <button class="chip big" data-track="wtc" role="radio">🎹 Studio Piano Master<small>11-ch · 24-bit / 96 kHz</small></button>
       <button class="chip big" data-track="orbit" role="radio">🛰️ 360° Spatial Orbit<small>12-ch · 7.1 bed + 4 objects</small></button>
+      <button class="chip big" data-track="gold" role="radio">🎼 Open Goldberg · CC0<small>solo piano · 24-bit / 96 kHz</small></button>
+      <button class="chip big" data-track="taiko" role="radio">🥁 Tampa Taiko · CC0<small>live drums · native 16-bit / 44.1 kHz</small></button>
+      <button class="chip big" data-track="s51" role="radio">🔊 Löschoperationen 5.1 · CC0<small>6-ch surround · 24-bit / 44.1 kHz</small></button>
       <label class="chip big file" role="button">📂 Load Local .upa File<small id="localName">any .upa on this device</small><input type="file" id="fileIn" accept=".upa,application/octet-stream"></label>
     </div>
 
@@ -69,6 +72,14 @@
       <div><b id="tMs">—</b><span>WASM decode time</span></div>
       <div><b id="tSpd">—</b><span>Speed (× real-time)</span></div>
       <div><b id="tVer">—</b><span>Format · profile</span></div>
+    </div>
+    <div class="label">Progressive tree telemetry (v1.2.1)</div>
+    <div class="tgrid live">
+      <div class="wide"><b id="tRootRate">—</b><span>Level 1 root-only bitrate · ratio</span></div>
+      <div class="wide"><b id="tFullRate">—</b><span>Full lossless bitrate · ratio</span></div>
+      <div><b id="tFirst">—</b><span>First audio (stepped start)</span></div>
+      <div><b id="tSeek">—</b><span>Seek latency (root segment)</span></div>
+      <div><b id="tSimd">—</b><span>WASM build · real-time factor</span></div>
     </div>
     <div class="treebar" id="treebar"><div class="l1"></div><div class="l2"></div><div class="l3"></div><div class="rd" id="readMark"></div></div>
     <div class="legend"><span class="k l1"></span>L1 root <span class="k l2"></span>L2 branches <span class="k l3"></span>L3 spatial <span class="k rd"></span>bytes read this level</div>

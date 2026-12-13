@@ -9,6 +9,13 @@ const TRACKS = {
   orbit: { url: 'samples/spatial_orbit_demo.upa', title: '360° Spatial Orbit Demo',
     meta: 'Original synth piece · 7.1 bed + 4 orbiting objects · 24-bit / 48 kHz',
     layout: [30, -30, 0, 0, 90, -90, 135, -135, 60, -20, 160, -100], lfe: [3] },
+  // v1.2.1 CC0 excerpts (--level default); full sources and licences: bench/tracks_cc0_10.csv
+  gold: { url: 'samples/cc0_open_goldberg_var4_24_96.upa', title: 'Open Goldberg Variations — Var. 4 (excerpt)',
+    meta: 'Kimiko Ishizaka · CC0 (archive.org/details/OpenGoldbergVariations) · 9 s · 24-bit / 96 kHz', layout: [30, -30] },
+  taiko: { url: 'samples/cc0_tampa_taiko_16_44k1.upa', title: 'Aripeka Kanetoko — live (excerpt)',
+    meta: 'Tampa Taiko · CC0 (archive.org/details/TampaTaikoInYborCityTampaFloridaApril42012) · 14 s · native 16-bit / 44.1 kHz', layout: [30, -30] },
+  s51: { url: 'samples/cc0_loschoperationen_5_1_24_44k1.upa', title: 'décolorerai — 5.1 surround (excerpt)',
+    meta: 'Löschoperationen · CC0 (archive.org/details/balsamowachmy_5.1) · 4.5 s · 5.1 · 24-bit / 44.1 kHz · front-pair root', layout: [30, -30, 0, 0, 110, -110], lfe: [3] },
 };
 const S = { X: null, track: null, info: null, mode: 1, rig: 'cabin', loop: true, cache: {}, spatial: null,
   ctx: null, src: null, graph: null, playing: false, t0: 0, offset: 0, buf: null, busy: false, file: null, fileName: '' };
@@ -175,7 +182,7 @@ async function openTrack(key, bytes, name) {
   try {
     const t = TRACKS[key]; $('title').textContent = t ? t.title : name; $('meta').textContent = t ? t.meta : 'Local file';
     if (!bytes) bytes = await fetchBytes(t.url);
-    S.X.upa_close(); S.info = wasmOpen(bytes); bytes = null;
+    S.X.upa_close(); S.info = wasmOpen(bytes); bytes = null; S.seekMs = 0; S.firstMs = rootProbe(0);
     if (S.mode === 3 && !S.info.has_spatial) S.mode = 2;
     await switchMode(S.mode, wasPlaying);
   } catch (e) { status('⚠ ' + e.message); }
@@ -187,7 +194,7 @@ async function switchMode(mode, autoplay) {
   // stepped start: Level 2/3 not decoded yet and we are (about to be) playing -> Level 1 root first
   const stepped = was && S.ctx && mode >= 2 && !S.cache[mode] && !(mode === 3 && S.cache[2]);
   try {
-    if (stepped) { stopSrc(); previewStart(t); S.playing = true; ui(); status('▶ Level 1 stereo root playing (first audio in ' + PV.firstMs.toFixed(0) + ' ms) · decoding Level ' + mode + '…'); }
+    if (stepped) { stopSrc(); previewStart(t); S.firstMs = PV.firstMs; S.playing = true; ui(); status('▶ Level 1 stereo root playing (first audio in ' + PV.firstMs.toFixed(0) + ' ms) · decoding Level ' + mode + '…'); }
     const r = await decodeLevel(mode); S.cur = r; if (mode === 3) resetTrails(); telemetry(); setProg(1);
     status(mode === 3 && !r.spatial ? 'This file has no Level 3 spatial leaves — playing Level 2.' : (stepped ? 'Promoted Level 1 root → Level ' + mode + ' (root first audio ' + PV.firstMs.toFixed(0) + ' ms, full level ' + r.ms.toFixed(0) + ' ms)' : 'Ready · Level ' + mode + ' decoded in ' + r.ms.toFixed(0) + ' ms'));
     if (stepped && PV.gain) startAt(previewTime(), XFADE); else if (was && S.ctx && !(stepped && !S.playing)) startAt(S.src ? curTime() : t); else { previewStop(0); S.offset = Math.min(t, r.buf.duration); }
@@ -199,6 +206,9 @@ async function switchMode(mode, autoplay) {
 const fmtB = (b) => b >= 1048576 ? (b / 1048576).toFixed(2) + ' MB' : b >= 1024 ? (b / 1024).toFixed(1) + ' KB' : b + ' B';
 const fmtT = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 function status(s) { $('status').textContent = s; } function setProg(f) { $('progBar').style.width = (100 * f).toFixed(1) + '%'; }
+/* v1.2.1 latency probes: time to decode ONE Level 1 root segment (what a stepped start / seek waits for). */
+function rootProbe(seg) { const X = S.X; if (!X || !S.info) return 0; const t = performance.now(); const n = X.upa_decode_seg(1, Math.max(0, Math.min(seg, X.upa_nseg() - 1))); return n < 0 ? 0 : performance.now() - t; }
+const kbps = (bytes, secs) => (bytes * 8 / Math.max(secs, 1e-6) / 1000);
 function telemetry() {
   const i = S.info; if (!i) return; const r = S.cur;
   $('tSr').textContent = (i.sample_rate / 1000) + ' kHz'; $('tBits').textContent = i.float ? '32-bit float' : i.bits + '-bit int';
@@ -209,6 +219,12 @@ function telemetry() {
   tb.querySelector('.l1').style.width = (100 * (i.root_bytes + i.header_index_bytes) / tot) + '%'; tb.querySelector('.l2').style.width = (100 * i.branch_bytes / tot) + '%'; tb.querySelector('.l3').style.width = (100 * l3w / tot) + '%';
   if (r) { const pct = 100 * r.bytes / tot; $('tSel').textContent = fmtB(r.bytes) + ' of ' + fmtB(tot) + ' · ' + pct.toFixed(1) + '% of file read (Level ' + S.mode + ')';
     $('readMark').style.width = Math.min(100, pct) + '%'; $('tMs').textContent = r.ms.toFixed(1) + ' ms'; $('tSpd').textContent = (i.duration_s * 1000 / Math.max(r.ms, 0.01)).toFixed(0) + '×'; }
+  const rb = i.root_bytes + i.header_index_bytes, d = i.duration_s;
+  $('tRootRate').textContent = kbps(rb, d).toFixed(0) + ' kbps · ' + (100 * rb / i.pcm_bytes).toFixed(1) + '% of PCM';
+  $('tFullRate').textContent = kbps(i.file_bytes, d).toFixed(0) + ' kbps · ' + i.ratio_pct.toFixed(1) + '% of PCM';
+  $('tFirst').textContent = (S.firstMs || 0).toFixed(1) + ' ms'; $('tSeek').textContent = S.seekMs ? S.seekMs.toFixed(1) + ' ms' : '— (scrub to measure)';
+  $('tSimd').textContent = (S.wasmKind || '?') + (r ? ' · ' + (i.duration_s * 1000 / Math.max(r.ms, 0.01)).toFixed(0) + '× RT' : '');
+  $('tSimd').parentElement.classList.toggle('simd', S.wasmKind === 'SIMD');
 }
 function ui() {
   for (const b of document.querySelectorAll('[data-track]')) b.classList.toggle('sel', b.dataset.track === S.track);
@@ -234,7 +250,8 @@ for (const b of document.querySelectorAll('[data-rig]')) b.addEventListener('cli
 $('loop').addEventListener('click', () => { S.loop = !S.loop; if (S.src) S.src.loop = S.loop; ui(); });
 const seek = $('seek'); let seeking = false;
 seek.addEventListener('input', () => { seeking = true; setRangeFill(seek); if (S.cur) $('tCur').textContent = fmtT(seek.value / 1000 * S.cur.buf.duration); });
-seek.addEventListener('change', () => { seeking = false; if (!S.cur) return; const t = seek.value / 1000 * S.cur.buf.duration; resetTrails(); if (S.playing) startAt(t); else S.offset = t; });
+seek.addEventListener('change', () => { seeking = false; if (!S.cur) return; const t = seek.value / 1000 * S.cur.buf.duration;
+  if (S.info) { S.seekMs = rootProbe(Math.floor(t * S.info.sample_rate / (S.info.frame_size * S.info.frames_per_seg))); telemetry(); } resetTrails(); if (S.playing) startAt(t); else S.offset = t; });
 $('vol').addEventListener('input', (e) => { setRangeFill(e.target); if (S.master) S.master.gain.setTargetAtTime(vol(), S.ctx.currentTime, 0.02); });
 setRangeFill($('vol'));
 

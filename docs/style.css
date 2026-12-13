@@ -46,3 +46,6 @@ input[type=range]::-moz-range-thumb{width:30px;height:30px;border-radius:50%;bac
 .foot{font-size:12.5px;color:var(--dim);margin:10px 0 0}.foot a{color:var(--acc)}code{color:#bfefff}
 @media (max-width:900px){.grid{grid-template-columns:1fr;grid-template-areas:"player" "radar" "tele"}.tracks{grid-template-columns:1fr}.play{width:84px;height:84px}h1{font-size:20px}}
 @media (max-width:520px){.seg3 .big{font-size:14px;padding:8px 6px}.tgrid{grid-template-columns:repeat(2,1fr)}.tgrid .wide{grid-column:span 2}}
+
+.tgrid.live { margin-top: 6px; }
+.tgrid.live .simd b { color: #7cff6b; }
