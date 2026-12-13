@@ -32,6 +32,7 @@ fn run() -> Result<()> {
             if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
             if fl.contains_key("frame-ms") || fl.contains_key("seg-frames") || std::env::var("UPA_ST_PRESETS").is_ok() || std::env::var("UPA_NO_TUNING").is_ok() { o.material_tuning = false; }
             if std::env::var("UPA_NO_ROOT_SHIFT").is_ok() { underpressure::frame::ROOT_SHIFT.store(false, std::sync::atomic::Ordering::Relaxed); }
+            if let Some(v) = fl.get("root-bits") { o.root_bits = v.parse().map_err(|_| UpaError("root-bits must be 8..24".into()))?; }
             if let Some(v) = fl.get("max-order") { o.max_order = v.parse().map_err(|_| UpaError("max-order".into()))?; }
             if let Some(v) = fl.get("root") { o.root = RootMode::parse(v).ok_or_else(|| UpaError(format!("--root must be auto|downmix|pair:a,b, got {:?}", v)))?; }
             if fl.contains_key("no-root-pred") { o.root_pred = false; }
@@ -81,7 +82,8 @@ fn run() -> Result<()> {
             for (b, br) in h.branches.iter().enumerate() { println!("  [{}] L{} kind={} ch={} {} bytes={}", b, br.level, br.kind, br.channel, br.name, tot[b]); }
             for (n, l) in &h.presets { println!("  preset {} = {:?}", n, l); }
         }
-        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: 16-bit master (long frames, presets 1-8; other input 1-5) | default (omitted): general (16-bit long frames 1-6, 24-bit 1-7, float pair-root chains) | max: 24-bit+/float/spatial, tries several plans, keeps the smallest; UPA_ST_PRESETS=1,2,.. overrides\n  --root auto (omitted): stereo input -> pair:0,1 (no redundant branches); mono / >2 ch -> downmix"); std::process::exit(2); }
+        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: 16-bit master (long frames, presets 1-8; other input 1-5) | default (omitted): general (16-bit long frames 1-6, 24-bit 1-7, float pair-root chains) | max: 24-bit+/float/spatial, tries several plans in parallel, keeps the smallest
+  --root-bits 24|16: precision of the downmix root of float files (default 24); UPA_ST_PRESETS=1,2,.. overrides\n  --root auto (omitted): stereo input -> pair:0,1 (no redundant branches); mono / >2 ch -> downmix"); std::process::exit(2); }
     }
     Ok(())
 }

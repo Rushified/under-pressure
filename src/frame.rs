@@ -562,22 +562,47 @@ pub fn decode_int_frame_ctx(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: 
     let x = decode_int_frame(d, n, root)?; ctx.reset_state(); ctx.push_hist(&x, root); Ok(x)
 }
 /// Level 1 stereo root as a segment chain: one stereo mode per segment, each substream a mode-8 chain.
-pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
+pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> { encode_root_chain_x(l, r, fs, window, mo, presets, 1, true) }
+/// v2.3.1 round 2 Level 1 stereo root search (profile 0x04). Merges two 16-bit fixes:
+/// 1. root wasted-LSB pre-shift: the stereo transform runs on (L >> k, R >> k), so M = (L + R) >> 1 carries no redundant parity bit;
+/// 2. v1.3.1 probe-coded stereo mode (port of d348a76): exact = 0 legacy LPC-error estimate, 1 probe-code L/R/S/M (no LMS,
+///    order <= 8) and take the cheapest pair, 2 probe mode AND estimate mode fully coded, smaller kept, 3 all four modes fully coded.
+/// Plus a new 0x04 tool, inter-channel prediction (mode byte bit 2): substream B is coded with substream A as its per-frame
+/// root predictor (selector + Q14 gain per frame through the normal mode-8 root path), i.e. adaptive per-frame cross-channel
+/// prediction on top of the per-segment stereo transform. Kept only when it codes smaller.
+/// The candidate chains of one segment are independent, so with threads > 1 they are coded concurrently (par_map).
+pub fn encode_root_chain_x(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize, presets: &[u8], exact: u8, xpred: bool) -> Vec<Vec<u8>> { encode_root_chain_t(l, r, fs, window, mo, presets, exact, xpred, 1) }
+pub fn encode_root_chain_t(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize, presets: &[u8], exact: u8, xpred: bool, threads: usize) -> Vec<Vec<u8>> {
+    let exact = match std::env::var("UPA_STEREO_SEARCH").ok().and_then(|v| v.parse::<u8>().ok()) { Some(v) => v.min(3), None => exact };
+    let xpred = xpred && std::env::var("UPA_NO_XPRED").is_err();
     let n = l.len(); let nfr = (n + fs - 1) / fs;
     if !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) { return (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_root_int(&l[a..e], &r[a..e], window, mo) }).collect(); }
-    // v2.3.1 (profile 0x04) root wasted-LSB pre-shift: the stereo transform runs on (L >> k, R >> k) so M = (L + R) >> 1
-    // no longer carries a redundant parity bit (16-bit sources in the 24-bit container lost 1 bit/sample on M in 0x03).
     let k = if ROOT_SHIFT.load(std::sync::atomic::Ordering::Relaxed) { let o = l.iter().chain(r.iter()).fold(0u64, |a, &v| a | v as u64); if o == 0 { 0 } else { o.trailing_zeros().min(23) } } else { 0 };
     let (lsv, rsv): (Vec<i64>, Vec<i64>);
     let (l, r): (&[i64], &[i64]) = if k > 0 { lsv = l.iter().map(|&v| v >> k).collect(); rsv = r.iter().map(|&v| v >> k).collect(); (&lsv, &rsv) } else { (l, r) };
     let s: Vec<i64> = (0..n).map(|i| l[i] - r[i]).collect(); let m: Vec<i64> = (0..n).map(|i| (l[i] + r[i]) >> 1).collect();
-    let mut tot = [0f64; 4];
-    for k in 0..nfr { let a = k * fs; let e = (a + fs).min(n);
-        let (el, er, es, em) = (analyze(&l[a..e], window, mo).est, analyze(&r[a..e], window, mo).est, analyze(&s[a..e], window, mo).est, analyze(&m[a..e], window, mo).est);
-        tot[0] += el + er; tot[1] += el + es; tot[2] += er + es; tot[3] += em + es; }
-    let mut mode = 0u8; for i in 1..4 { if tot[i] < tot[mode as usize] { mode = i as u8; } }
-    let (a, b): (&[i64], &[i64]) = match mode { 0 => (l, r), 1 => (l, &s), 2 => (r, &s), _ => (&m, &s) };
-    let fa = encode_chain(a, None, fs, window, mo, presets); let fb = encode_chain(b, None, fs, window, mo, presets);
+    let sigs: [&[i64]; 4] = [l, r, &s, &m];
+    let pair = |mode: u8| -> (usize, usize) { match mode { 0 => (0, 1), 1 => (0, 2), 2 => (1, 2), _ => (3, 2) } };
+    let best_of = |z: &[usize]| -> u8 { let opts = [(z[0] + z[1], 0u8), (z[0] + z[2], 1), (z[1] + z[2], 2), (z[3] + z[2], 3)]; opts.iter().min_by_key(|o| o.0).unwrap().1 };
+    let est_mode = || { let mut tot = [0f64; 4];
+        for k in 0..nfr { let a = k * fs; let e = (a + fs).min(n);
+            let (el, er, es, em) = (analyze(&l[a..e], window, mo).est, analyze(&r[a..e], window, mo).est, analyze(&s[a..e], window, mo).est, analyze(&m[a..e], window, mo).est);
+            tot[0] += el + er; tot[1] += el + es; tot[2] += er + es; tot[3] += em + es; }
+        let mut mode = 0u8; for i in 1..4 { if tot[i] < tot[mode as usize] { mode = i as u8; } } mode };
+    let sz = |v: &Vec<Vec<u8>>| v.iter().map(|f| f.len()).sum::<usize>();
+    let probe_mode = || { let z = crate::par::par_map(4, threads, |i| sz(&encode_chain(sigs[i], None, fs, window, mo.min(8), &[]))); best_of(&z) };
+    let cands: Vec<u8> = match exact { 0 => vec![est_mode()], 1 => vec![probe_mode()], 2 => { let (a, b) = (probe_mode(), est_mode()); if a == b { vec![a] } else { vec![a, b] } }, _ => vec![0, 1, 2, 3] };
+    // jobs: plain substreams needed by the candidates, plus (xpred) B-from-A variants; all coded concurrently
+    let mut jobs: Vec<(usize, Option<usize>)> = vec![];
+    for &md in &cands { let (x, y) = pair(md); for j in [(x, None), (y, None)] { if !jobs.contains(&j) { jobs.push(j); } } if xpred { let j = (y, Some(x)); if !jobs.contains(&j) { jobs.push(j); } } }
+    let coded = crate::par::par_map(jobs.len(), threads, |i| { let (id, pr) = jobs[i]; match pr { None => encode_chain(sigs[id], None, fs, window, mo, presets), Some(p) => encode_chain(sigs[id], Some([sigs[p], sigs[p]]), fs, window, mo, presets) } });
+    let get = |j: (usize, Option<usize>)| jobs.iter().position(|&x| x == j);
+    let mut best: Option<(usize, u8, usize, usize)> = None; // (bytes, mode byte, job a, job b)
+    for &md in &cands { let (x, y) = pair(md); let ja = get((x, None)).unwrap();
+        let mut opts = vec![(get((y, None)).unwrap(), 0u8)]; if xpred { opts.push((get((y, Some(x))).unwrap(), 4u8)); }
+        for (jb, fl) in opts { let t = sz(&coded[ja]) + sz(&coded[jb]); if best.map_or(true, |b| t < b.0) { best = Some((t, md | fl, ja, jb)); } } }
+    let (_, mode, ja, jb) = best.unwrap(); let mut coded = coded;
+    let fb = std::mem::take(&mut coded[jb]); let fa = std::mem::take(&mut coded[ja]);
     let mb = mode | ((k as u8) << 3);
     fa.into_iter().zip(fb).map(|(x, y)| pack2(mb, x, y)).collect()
 }
@@ -585,7 +610,8 @@ pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: us
 pub static ROOT_SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn decode_root_int_ctx(d: &[u8], n: usize, ca: &mut Ctx, cb: &mut Ctx) -> Result<(Vec<i64>, Vec<i64>)> {
     let (mode, fa, fb) = unpack2(d)?;
-    let a = decode_int_frame_ctx(fa, n, None, ca)?; let b = decode_int_frame_ctx(fb, n, None, cb)?;
+    let a = decode_int_frame_ctx(fa, n, None, ca)?;
+    let b = if mode & 4 != 0 { decode_int_frame_ctx(fb, n, Some([&a, &a]), cb)? } else { decode_int_frame_ctx(fb, n, None, cb)? };
     combine_root(mode, a, b, n)
 }
 /// Split a Level 1 stereo root frame into (mode, substream A, substream B). The two substreams are independent
@@ -595,7 +621,7 @@ pub fn split_root(d: &[u8]) -> Result<(u8, &[u8], &[u8])> { unpack2(d) }
 pub fn combine_root(mode: u8, a: Vec<i64>, b: Vec<i64>, n: usize) -> Result<(Vec<i64>, Vec<i64>)> {
     if a.len() != n || b.len() != n { return err("root substream length"); }
     // v2.3.1 (profile 0x04): mode byte = stereo mode (bits 0-1) | k << 3 (root wasted-LSB pre-shift, k <= 23); bit 2 must be 0.
-    let k = (mode >> 3) as u32; if mode & 4 != 0 || k > 23 { return err("bad stereo mode"); }
+    let k = (mode >> 3) as u32; if k > 23 { return err("bad stereo mode"); } // bit 2 = B predicted from A (decoded by the caller)
     let (l, r) = combine_root_m(mode & 3, a, b, n)?;
     if k == 0 { return Ok((l, r)); }
     Ok((l.into_iter().map(|v| v.wrapping_shl(k)).collect(), r.into_iter().map(|v| v.wrapping_shl(k)).collect()))
@@ -618,7 +644,11 @@ fn combine_root_m(mode: u8, a: Vec<i64>, b: Vec<i64>, n: usize) -> Result<(Vec<i
 // ---------------------------------------------------------------------------------------------------------------
 pub static FLOAT_CHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Float integer-part chains use EncodeOptions::float_lms_presets (short cascades: the long ones cost 2x encode / 1.3x decode for <0.05% on noise-like float stems).
-pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
+pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> { encode_float_chain_r(x, None, fs, window, mo, presets) }
+/// v2.3.1 (profile 0x04): map an int24-grid root (v / 2^23) into a float chain's integer-part domain (emax): r * 2^(127 - emax).
+pub fn root_to_float_domain(r: &[i64], emax: u32) -> Vec<i64> { if emax <= 127 { let k = (127 - emax).min(40); r.iter().map(|&v| v.wrapping_shl(k)).collect() } else { let k = (emax - 127).min(63); r.iter().map(|&v| v >> k).collect() } }
+/// Float chain whose integer part may use the int24 downmix root (ROOT_DOWNMIX_I24 files) as its per-frame root predictor.
+pub fn encode_float_chain_r(x: &[u32], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     let n = x.len(); let nfr = (n + fs - 1) / fs;
     let stateless = || (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_float_frame(&x[a..e], window, mo) }).collect::<Vec<_>>();
     if !FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed) || !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) || x.iter().all(|&b| b == 0) { return stateless(); }
@@ -626,7 +656,8 @@ pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize, prese
     for &b in x { let e = (b >> 23) & 0xff; if e == 255 || (e == 0 && (b & 0x7fffff) != 0) { return stateless(); } if e > emax { emax = e; } }
     if emax == 0 { return stateless(); }
     let v: Vec<i64> = x.iter().map(|&b| { let e = (b >> 23) & 0xff; if e == 0 { return 0; } let d = emax - e; let m = (b & 0x7fffff) | 0x800000; let i = if d >= 24 { 0 } else { (m >> d) as i64 }; if b >> 31 == 1 { -i } else { i } }).collect();
-    let bodies = encode_chain_p(&v, None, fs, window, mo, presets);
+    let rs = root.map(|r| [root_to_float_domain(r[0], emax), root_to_float_domain(r[1], emax)]);
+    let bodies = encode_chain_p(&v, rs.as_ref().map(|r| [&r[0][..], &r[1][..]]), fs, window, mo, presets);
     let out: Vec<Vec<u8>> = bodies.into_iter().enumerate().map(|(k, body)| {
         let a = k * fs; let e = (a + fs).min(n);
         let mut o = vec![9u8, emax as u8]; put_uv(&mut o, body.len() as u64); o.extend(body);
@@ -636,12 +667,14 @@ pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize, prese
         o.extend(bw.finish()); o }).collect();
     out
 }
-pub fn decode_float_frame_ctx(d: &[u8], n: usize, ctx: &mut Ctx) -> Result<Vec<u32>> {
+pub fn decode_float_frame_ctx(d: &[u8], n: usize, ctx: &mut Ctx) -> Result<Vec<u32>> { decode_float_frame_ctx_r(d, n, ctx, None) }
+pub fn decode_float_frame_ctx_r(d: &[u8], n: usize, ctx: &mut Ctx, root: Option<[&[i64]; 2]>) -> Result<Vec<u32>> {
     if d.first() != Some(&9) { *ctx = Ctx::default(); return decode_float_frame(d, n); }
     if d.len() < 2 { return err("float frame"); }
     let emax = d[1] as u32; if emax == 0 || emax == 255 { return err("float exponent"); }
     let mut pos = 2; let bl = get_uv(d, &mut pos)? as usize; if pos + bl > d.len() || bl == 0 { return err("float body eof"); }
-    let v = decode_int_frame_ctx(&d[pos..pos + bl], n, None, ctx)?; pos += bl;
+    let rs = match root { Some(r) => { if r[0].len() != n || r[1].len() != n { return err("root length"); } Some([root_to_float_domain(r[0], emax), root_to_float_domain(r[1], emax)]) } None => None };
+    let v = decode_int_frame_ctx(&d[pos..pos + bl], n, rs.as_ref().map(|r| [&r[0][..], &r[1][..]]), ctx)?; pos += bl;
     let mut br = BitReader::new(&d[pos..]); let mut out = Vec::with_capacity(n);
     for &vi in &v {
         if vi == 0 { let fl = br.get(1)?; out.push(if fl == 1 { br.get(32)? as u32 } else { 0 }); }

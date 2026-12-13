@@ -144,3 +144,14 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
 * **Stereo-root wasted-LSB pre-shift.** The int stereo root mode byte is `smode | (k << 3)` (bits 0-1 = the 5.1 stereo mode, bit 2 must be 0, k <= 23). The substreams code the stereo transform of `(L >> k, R >> k)`; after combining, the decoder outputs `L << k, R << k`. The encoder uses k = trailing zero bits common to L and R over the (root, segment) chain. This removes the redundant parity bit of M = (L + R) >> 1 that 0x03 carried for 16-bit sources (about 1 bit per stereo sample).
 * **Float stereo-root chains.** Float stereo root substreams may be mode-9 chains (5.6), one context per substream, reset per segment.
 * Encoder (not normative): `--level fast|default|max` picks frame geometry, LMS presets and the root from the input material (16-bit / 24-bit / 32-bit float, channel count, spatial JSON bed); `max` encodes several plans and keeps the smallest file.
+
+### 8.1 Round 2 additions (still profile 0x04)
+* **Stereo-root inter-channel prediction.** Root mode byte bit 2 set: substream B is decoded with substream A as its root
+  predictor input (`root = [A, A]`, the normal per-frame selector + Q14 gain of 5.2/5.3; inside a mode-10 wrapper A is shifted too).
+  B therefore depends on A of the same frame; the encoder keeps it only when it codes smaller.
+* **root_mode 3 = int24 downmix root of a float32 file.** The Level 1 downmix is carried as an int stereo chain (24-bit grid,
+  1.0 -> 2^23, attenuated only if the mix would clip; `--root-bits 16` puts it on a 16-bit grid). Decoders output the root as
+  f32 = v / 2^23. root_pred may be 1: Level 2 float chains then use the root as predictor input in their integer-part domain,
+  `r * 2^(127 - emax)` (left shift, capped at 40) or `r >> (emax - 127)`, per (branch, segment) emax.
+* Encoder: the stereo mode is probe-coded (v1.3.1 search, run on the pre-shifted signal); max fully codes probe + estimate modes and
+  every frame geometry {170.7, 85.3, 20} ms, with the plans running concurrently.
