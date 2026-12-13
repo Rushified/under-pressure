@@ -27,8 +27,8 @@ VECS = [("stereo_2ch_16_44k1", 2, 44100, "i16", "Native 16-bit stereo 44.1 kHz (
         ("stereo_2ch_16in24_44k1", 2, 44100, "i16in24", "16-bit content zero-padded into 24-bit stereo (wasted-LSB shift k = 8)"),
         ("mono_1ch_16_44k1", 1, 44100, "i16", "Native 16-bit mono 44.1 kHz (v1.2 mono root, no Level 2 branch)"),
         ("stereo_2ch_24_48k", 2, 48000, "i24", "Stereo 24/48, default auto root = pair:0,1 (root only, no Level 2)"),
-        ("surround_6ch_24_48k", 6, 48000, "i24", "5.1 surround 24/48 (downmix root + 6 Level 2 branches)"),
-        ("hires_8ch_24_96k", 8, 96000, "i24", "8-channel 24/96"),
+        ("surround_6ch_24_48k", 6, 48000, "i24", "5.1 surround 24/48 (auto root = front pair ch0+ch1 + 4 root-predicted Level 2 branches)"),
+        ("hires_8ch_24_96k", 8, 96000, "i24", "8-channel 24/96 (auto front-pair root + 6 Level 2 branches)"),
         ("float_4ch_f32_48k", 4, 48000, "f32", "4-channel 32-bit float / 48 kHz (incl. a -0.0 sample)")]
 man = {"format": "UPA1 / codec profile 0x03", "encoder": "libunderpressure 1.2.1 --level default", "hash": "sha256 of 'upa decode --raw' output (interleaved LE PCM)", "vectors": []}
 sums = []

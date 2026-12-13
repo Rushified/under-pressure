@@ -93,12 +93,13 @@ Measured on this machine (`bench/`); every row is a bit-exact round trip. Percen
 | 11-ch 24/96 studio master (above) | **26.76%** (`default`) | 28.81% | 29.42% | UPA wins |
 | 43 genuine 24-bit stereo tracks, 30 s each (50-track run) | **60.66%** (`max`) | 61.62% (`-8 -e -p`) | 61.31% | UPA smallest on 43/43 vs FLAC, 40/43 vs WavPack |
 | 24/96 solo piano (CC0 #1, 30 s) | **47.83%** | 48.35% | — | UPA wins |
-| 16-bit stereo in a 24-bit container (CC0 #6 taiko, 30 s) | 28.86% | **27.84%** | — | FLAC still `1 pp smaller (UPA was 59.96% before 1.2.1) |
+| 16-bit stereo in a 24-bit container (CC0 #6 taiko, 30 s) | 28.86% | **27.84%** | — | FLAC still ~1 pp smaller (UPA was 59.96% before 1.2.1) |
 | Native 16-bit stereo, transient-heavy (CC0 #6 taiko, 30 s) | 43.29% | **41.72%** | — | FLAC wins by 1.6 pp |
 | Native 16-bit mono (CC0 #4 a cappella, 30 s) | **53.17%** | 54.15% | — | UPA wins (new mono root) |
-| 5.1 film mixes (50-track run) | 59.1–78.2% | **41.8–57.3%** (FLAC / WavPack) | | FLAC / WavPack win: the stereo downmix root costs `17–21 pp |
-| Decode speed, 30 s stereo clips (50-track run) | `300–420× RT | **`513–531× RT** | `546× RT | FLAC / WavPack decode 1.4–1.8× faster |
-| Encode speed (50-track median) | 63–84× RT | **148× RT** | 9.8× RT | FLAC `-8` encodes fastest; UPA `12× faster than FLAC `-8 -e -p` |
+| 5.1 ambient (CC0 #10, 12 s), 1.2.1 auto front-pair root | **65.90%** | 66.81% | 67.05% | UPA wins (downmix root was 91.98%) |
+| 5.1 film mixes with `--root downmix` / spatial files (50-track run) | 59.1–78.2% | **41.8–57.3%** (FLAC / WavPack) | | FLAC / WavPack win: a full stereo downmix root costs ~17–26 pp |
+| Decode speed, 30 s stereo clips (50-track run) | ~300–420× RT | **~513–531× RT** | ~546× RT | FLAC / WavPack decode 1.4–1.8× faster |
+| Encode speed (50-track median) | 63–84× RT | **148× RT** | 9.8× RT | FLAC `-8` encodes fastest; UPA ~12× faster than FLAC `-8 -e -p` |
 
 What only UPA does: instant Level 1 stereo playback of any multichannel file, per-channel / per-segment random access over
 HTTP ranges, and bit-exact spatial-object metadata in the same file.

@@ -66,7 +66,8 @@ A mismatch is a hard decode error.
 * **Level 1 — root (branch 0)**. Always playable alone as stereo.
   * *pair* (default for 2 channels): master channels root_a / root_b are the root; they have no Level 2 branch.
   * *mono* (v1.2, default for 1 channel): the single channel is the root, coded as one chain; stereo playback is L = R = ch0. No Level 2 branch.
-  * *downmix* (default for > 2 channels): an encoder-side stereo downmix (static pan per channel, optional dynamic object
+  * The reference encoder's auto choice: 1 ch -> mono, 2..8 ch -> pair (0, 1), > 8 ch or spatial JSON / explicit layout -> downmix.
+  * *downmix*: an encoder-side stereo downmix (static pan per channel, optional dynamic object
     pans from the spatial JSON, peak-normalised). For int16 sources it is rounded to multiples of 256. Every master channel then has its own Level 2 branch.
 * **Level 2 — channel branches** (kind 1): one master channel each, depending only on the root (when root_pred = 1), never on siblings.
 * **Level 3 — spatial leaves** (kind 2): per-segment integer series of object metadata (`src/spatial.rs`).

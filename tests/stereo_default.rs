@@ -30,7 +30,7 @@ fn root_mode_resolve_and_parse() {
     assert_eq!(EncodeOptions::default().root, RootMode::Auto);
     assert_eq!(RootMode::Auto.resolve(2), RootMode::Pair(0, 1));
     assert_eq!(RootMode::Auto.resolve(1), RootMode::Downmix);
-    assert_eq!(RootMode::Auto.resolve(6), RootMode::Downmix);
+    assert_eq!(RootMode::Auto.resolve(6), RootMode::Pair(0, 1)); assert_eq!(RootMode::Auto.resolve(9), RootMode::Downmix);
     assert_eq!(RootMode::Downmix.resolve(2), RootMode::Downmix);
     assert_eq!(RootMode::Pair(1, 0).resolve(2), RootMode::Pair(1, 0));
     assert_eq!(RootMode::parse("auto"), Some(RootMode::Auto));
@@ -79,7 +79,7 @@ fn mono_and_multichannel_keep_downmix_and_overrides_work() {
         let p = tmp(&format!("mc{}.upa", nch)); encode_file(&w, &p, &EncodeOptions::default()).unwrap();
         let u = UpaFile::open(&p).unwrap();
         if nch == 1 { assert_eq!(u.hdr.root_mode, ROOT_MONO, "mono uses the v1.2 mono root"); assert_eq!(level2_count(&u.hdr), 0); }
-        else { assert_eq!(u.hdr.root_mode, ROOT_DOWNMIX, "{} ch keeps downmix", nch); assert_eq!(level2_count(&u.hdr), nch); }
+        else { assert_eq!(u.hdr.root_mode, ROOT_PAIR, "{} ch uses the front-pair root", nch); assert_eq!(level2_count(&u.hdr), nch - 2); }
         assert_eq!(decode_all(&p, &(0..nch as u16).map(Sel::Ch).collect::<Vec<_>>()), data);
     }
     let data = mk(2, &mut r); let w = tmp("ovr.wav"); write_wav(&w, 2, 44100, false, &data);

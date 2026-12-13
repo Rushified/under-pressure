@@ -49,24 +49,24 @@
     },
     {
       "file": "vectors/surround_6ch_24_48k.upa",
-      "description": "5.1 surround 24/48 (downmix root + 6 Level 2 branches)",
+      "description": "5.1 surround 24/48 (auto root = front pair ch0+ch1 + 4 root-predicted Level 2 branches)",
       "channels": 6,
       "sample_rate": 48000,
       "format": "int24",
       "samples_per_channel": 12000,
-      "upa_bytes": 181562,
-      "upa_sha256": "c9a0105471916844545f794ed0f7fe4486732b866bc5c980469acac71b22e616",
+      "upa_bytes": 134907,
+      "upa_sha256": "ba4c0336cb9abf4b8a4185a1aca267fa945d006985357f6b60b8e57929bbceb0",
       "pcm_sha256": "37daff461cd631fd2c9ed483eb50d9c9289f8f54eda6575dfd2f511d4871edda"
     },
     {
       "file": "vectors/hires_8ch_24_96k.upa",
-      "description": "8-channel 24/96",
+      "description": "8-channel 24/96 (auto front-pair root + 6 Level 2 branches)",
       "channels": 8,
       "sample_rate": 96000,
       "format": "int24",
       "samples_per_channel": 24000,
-      "upa_bytes": 445177,
-      "upa_sha256": "44370698c96d99520f9d002319bd7d7344858df5d6eb5dde8f6d66951c9add05",
+      "upa_bytes": 352581,
+      "upa_sha256": "d63d9ee66854438af0c60375dc1af585243ad438be298a14b4ec9fb93f779540",
       "pcm_sha256": "cbee75d98f4a1cd89b3e6b54f81bc0fa34ddf420835ae81b4f643b7c48701b97"
     },
     {
@@ -76,8 +76,8 @@
       "sample_rate": 48000,
       "format": "float32",
       "samples_per_channel": 12000,
-      "upa_bytes": 167058,
-      "upa_sha256": "79f559590cecae6fb809df55529838f51b199c4cc7275935d611cc2847bdf133",
+      "upa_bytes": 111314,
+      "upa_sha256": "966674575d616994a239c8cc7e063bfdca4bff266a22e0bf21d1ba452df64dd7",
       "pcm_sha256": "4212feaa6e72ea8f2f249003a1504038ceaa6274af71668efaf30396efc00d83"
     }
   ]

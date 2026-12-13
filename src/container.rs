@@ -97,14 +97,17 @@ impl Header {
 
 /// Level 1 stereo root selection.
 /// - Auto (default): 2-channel input -> Pair(0, 1) (the stereo signal IS the root; no redundant Level 2 branches);
-///   1-channel input -> v1.2 mono root (ROOT_MONO: the root IS ch0, no Level 2 branch); >2-channel input -> Downmix.
+///   1-channel input -> v1.2 mono root (ROOT_MONO: the root IS ch0, no Level 2 branch);
+///   3..=8-channel input (5.1 / 7.1 beds) -> Pair(0, 1): front L/R are the Level 1 stereo root and the other channels are
+///   root-predicted Level 2 branches (no redundant downmix; on real 5.1 this is ~26 pp smaller than the downmix root);
+///   >8 channels, or any input with a spatial JSON or explicit layout -> Downmix.
 /// - Downmix: an encoder-side stereo downmix is the root and every master channel is its own Level 2 branch.
 /// - Pair(a, b): master channels a and b are the root; the other channels are Level 2 branches.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum RootMode { #[default] Auto, Downmix, Pair(u16, u16) }
 impl RootMode {
     /// Resolves Auto for a given channel count (never returns Auto).
-    pub fn resolve(&self, channels: usize) -> RootMode { match self { RootMode::Auto => if channels == 2 { RootMode::Pair(0, 1) } else { RootMode::Downmix }, m => m.clone() } }
+    pub fn resolve(&self, channels: usize) -> RootMode { match self { RootMode::Auto => if (2..=8).contains(&channels) { RootMode::Pair(0, 1) } else { RootMode::Downmix }, m => m.clone() } }
     /// Parses "auto", "downmix" or "pair:a,b".
     pub fn parse(s: &str) -> Option<RootMode> {
         match s.trim().to_ascii_lowercase().as_str() { "auto" | "" => Some(RootMode::Auto), "downmix" | "dm" => Some(RootMode::Downmix),
@@ -212,7 +215,8 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let sp = match &o.spatial_json { Some(p) => Some(SpatialModel::build(&std::fs::read_to_string(p)?, nch)?), None => None };
     let is_int = format != FMT_F32;
     let mono_root = nch == 1 && o.root == RootMode::Auto;
-    let (root_mode, ra, rb) = if mono_root { (ROOT_MONO, 0u16, 0u16) } else { match o.root.resolve(nch) { RootMode::Downmix | RootMode::Auto => (ROOT_DOWNMIX, NONE16, NONE16),
+    let resolved = if o.root == RootMode::Auto && nch > 2 && (sp.is_some() || o.layout_az.is_some()) { RootMode::Downmix } else { o.root.resolve(nch) };
+    let (root_mode, ra, rb) = if mono_root { (ROOT_MONO, 0u16, 0u16) } else { match resolved { RootMode::Downmix | RootMode::Auto => (ROOT_DOWNMIX, NONE16, NONE16),
         RootMode::Pair(a, b) => { if a as usize >= nch || b as usize >= nch || a == b { return err("bad root pair"); } (ROOT_PAIR, a, b) } } };
     let mut branches = vec![Branch { kind: BR_ROOT, level: 1, channel: NONE16, parent: NONE16, name: if root_mode == ROOT_MONO { "L1 Mono Root (ch0)".into() } else if root_mode == ROOT_PAIR { format!("L1 Stereo Root (ch{}+ch{})", ra, rb) } else { "L1 Stereo Root (downmix)".into() } }];
     let mut ch_branch = vec![0u16; nch];

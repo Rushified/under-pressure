@@ -26,7 +26,8 @@ fn seeds() -> Vec<Vec<u8>> {
         let mut o = EncodeOptions::default(); o.threads = 2; f(&mut o); encode_file(&w, &p, &o).unwrap(); v.push(std::fs::read(&p).unwrap());
     };
     enc("stereo", 2, false, &|_| {});
-    enc("dm6", 6, false, &|o| { o.frame_ms = 5.0; o.seg_frames = 100; });
+    enc("dm6", 6, false, &|o| { o.frame_ms = 5.0; o.seg_frames = 100; o.root = RootMode::Downmix; });
+    enc("pair6", 6, false, &|_| {});
     enc("f32", 4, true, &|_| {});
     let mut j = String::from("{\"metadata_frame_rate_hz\":50,\"frames\":60,\"objects\":[{\"channel\":2,\"cls\":\"x\",\"azimuth_deg\":[");
     for t in 0..60 { if t > 0 { j.push(','); } j.push_str(&spatial::fmt_num(t * 30, 2, 1)); } j.push_str("]}]}");
