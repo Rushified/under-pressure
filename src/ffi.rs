@@ -42,7 +42,9 @@ fn root_arg(a: i32, b: i32) -> RootMode { if a >= 0 && b >= 0 { RootMode::Pair(a
 #[no_mangle] pub unsafe extern "C" fn upa_close(r: *mut UpaReader) { if !r.is_null() { drop(Box::from_raw(r)); } }
 #[no_mangle] pub unsafe extern "C" fn upa_channels(r: *const UpaReader) -> u32 { (*r).inner.hdr.channels as u32 }
 #[no_mangle] pub unsafe extern "C" fn upa_sample_rate(r: *const UpaReader) -> u32 { (*r).inner.hdr.sample_rate }
-#[no_mangle] pub unsafe extern "C" fn upa_format(r: *const UpaReader) -> u32 { (*r).inner.hdr.format as u32 }
+#[no_mangle] pub unsafe extern "C" fn upa_format(r: *const UpaReader) -> u32 { let f = (*r).inner.hdr.format; (if f == crate::FMT_INT16 { crate::FMT_INT24 } else { f }) as u32 }
+/// v1.2: bits per sample of the original source (16, 24 or 32). 16-bit sources are delivered as 24-bit PCM (low 8 bits zero).
+#[no_mangle] pub unsafe extern "C" fn upa_bits_per_sample(r: *const UpaReader) -> u32 { (*r).inner.hdr.source_bits() as u32 }
 #[no_mangle] pub unsafe extern "C" fn upa_total_samples(r: *const UpaReader) -> u64 { (*r).inner.hdr.total_samples }
 #[no_mangle] pub unsafe extern "C" fn upa_frame_size(r: *const UpaReader) -> u32 { (*r).inner.hdr.frame_size }
 #[no_mangle] pub unsafe extern "C" fn upa_branch_count(r: *const UpaReader) -> u32 { (*r).inner.hdr.branches.len() as u32 }
@@ -163,7 +165,7 @@ fn parse_pkt(d: &UpaFile, p: &[u8], want_data: bool) -> Result<Pkt, String> {
 }
 #[no_mangle] pub unsafe extern "C" fn upa_dec_close(d: *mut UpaDecoder) { if !d.is_null() { drop(Box::from_raw(d)); } }
 #[no_mangle] pub unsafe extern "C" fn upa_dec_sample_rate(d: *const UpaDecoder) -> u32 { if d.is_null() { 0 } else { (*d).inner.hdr.sample_rate } }
-#[no_mangle] pub unsafe extern "C" fn upa_dec_format(d: *const UpaDecoder) -> u32 { if d.is_null() { 0 } else { (*d).inner.hdr.format as u32 } }
+#[no_mangle] pub unsafe extern "C" fn upa_dec_format(d: *const UpaDecoder) -> u32 { if d.is_null() { 0 } else { let f = (*d).inner.hdr.format; (if f == crate::FMT_INT16 { crate::FMT_INT24 } else { f }) as u32 } }
 #[no_mangle] pub unsafe extern "C" fn upa_dec_packet_info(d: *const UpaDecoder, pkt: *const u8, pkt_len: usize, out_samples: *mut u32, out_channels_: *mut u32) -> i32 {
     if d.is_null() || pkt.is_null() { set_err("null arg"); return -1; }
     let p = std::slice::from_raw_parts(pkt, pkt_len);

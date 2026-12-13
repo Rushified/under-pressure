@@ -77,7 +77,9 @@ fn mono_and_multichannel_keep_downmix_and_overrides_work() {
     for nch in [1usize, 6] {
         let data = mk(nch, &mut r); let w = tmp(&format!("mc{}.wav", nch)); write_wav(&w, nch as u16, 48000, false, &data);
         let p = tmp(&format!("mc{}.upa", nch)); encode_file(&w, &p, &EncodeOptions::default()).unwrap();
-        let u = UpaFile::open(&p).unwrap(); assert_eq!(u.hdr.root_mode, ROOT_DOWNMIX, "{} ch keeps downmix", nch); assert_eq!(level2_count(&u.hdr), nch);
+        let u = UpaFile::open(&p).unwrap();
+        if nch == 1 { assert_eq!(u.hdr.root_mode, ROOT_MONO, "mono uses the v1.2 mono root"); assert_eq!(level2_count(&u.hdr), 0); }
+        else { assert_eq!(u.hdr.root_mode, ROOT_DOWNMIX, "{} ch keeps downmix", nch); assert_eq!(level2_count(&u.hdr), nch); }
         assert_eq!(decode_all(&p, &(0..nch as u16).map(Sel::Ch).collect::<Vec<_>>()), data);
     }
     let data = mk(2, &mut r); let w = tmp("ovr.wav"); write_wav(&w, 2, 44100, false, &data);

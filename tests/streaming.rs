@@ -91,7 +91,7 @@ fn streaming_abi_int24_mode8_downmix_and_pair() {
     let (nch, n) = (6usize, 48000 * 3 + 1234); let data = signal(nch, n, false); let w = tmp("s_i24.wav"); write_wav(&w, nch as u16, 48000, false, &data);
     for (name, root) in [("dm", RootMode::Downmix), ("pair", RootMode::Pair(0, 1))] {
         let p = tmp(&format!("s_i24_{}.upa", name)); let mut o = EncodeOptions::default(); o.root = root; encode_file(&w, &p, &o).unwrap();
-        assert_eq!(UpaFile::open(&p).unwrap().hdr.profile, PROFILE_LPC_RANS_V11); check_file(&p);
+        assert_eq!(UpaFile::open(&p).unwrap().hdr.profile, PROFILE_V12); check_file(&p);
     }
 }
 #[test]

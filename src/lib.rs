@@ -25,3 +25,5 @@ pub const VERSION: &str = "1.2.1";
 pub const PROFILE_LPC_RANS: u8 = 0x01;
 /// v1.1 bitstream: adds frame modes 3 (packed LPC coefs) and 4 (packed coefs + adaptive-scale rANS). v1.1 decoders read both profiles.
 pub const PROFILE_LPC_RANS_V11: u8 = 0x02;
+/// v1.2 bitstream: adds int frame mode 10 (wasted-LSB shift), sample format 3 (16-bit PCM) and root mode 2 (mono root).
+pub const PROFILE_V12: u8 = 0x03;

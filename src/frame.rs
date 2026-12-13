@@ -155,6 +155,8 @@ pub fn decode_int_frame(d: &[u8], n: usize, root: Option<[&[i64]; 2]>) -> Result
         Some(6) => { let mut pos = 1; let p = byte(d, &mut pos)?; if p == 0 || p as usize > LMS_PRESETS.len() { return err("bad lms preset"); } Ok(decode_body_x(d, &mut pos, n, root, 2, p as u16)?.0) }
         Some(7) => { let mut pos = 1; let p = byte(d, &mut pos)?; if p == 0 || p as usize > crate::lms::PRESETS7.len() { return err("bad lms7 preset"); } Ok(decode_body_x(d, &mut pos, n, root, 2, 0x100 | p as u16)?.0) }
         Some(8) => err("stateful frame outside a segment chain"),
+        Some(10) => { let (k, inner, rs) = unwrap_wasted(d, n, root)?; let rr = rs.as_ref().map(|r| [&r[0][..], &r[1][..]]);
+            Ok(decode_int_frame(inner, n, rr)?.into_iter().map(|v| v.wrapping_shl(k)).collect()) }
         _ => err("bad int frame mode"),
     }
 }
@@ -441,7 +443,25 @@ pub fn env_presets() -> Option<Vec<u8>> {
 }
 /// Encode one (branch, segment) chain of frames. x / root cover the whole segment.
 /// presets = LMS cascade presets searched for the chain (see Level::lms_presets).
-pub fn encode_chain(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> { encode_chain_p(x, root, fs, window, mo, presets) }
+/// v1.2 wasted-LSB detection: number of trailing zero bits common to every sample (0 if all zero or none).
+pub fn wasted_bits(x: &[i64]) -> u32 { let o = x.iter().fold(0u64, |a, &v| a | v as u64); if o == 0 { 0 } else { o.trailing_zeros().min(23) } }
+/// Encode one (branch, segment) chain. v1.2: when every sample of the chain has k >= 1 common trailing zero bits, the chain
+/// is coded on x >> k (with the root predictor input also >> k) and every frame is wrapped as [10][k][inner frame].
+pub fn encode_chain(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
+    let k = wasted_bits(x);
+    if k == 0 || !WASTED.load(std::sync::atomic::Ordering::Relaxed) { return encode_chain_p(x, root, fs, window, mo, presets); }
+    let xs: Vec<i64> = x.iter().map(|&v| v >> k).collect();
+    let rs: Option<[Vec<i64>; 2]> = root.map(|r| [r[0].iter().map(|&v| v >> k).collect(), r[1].iter().map(|&v| v >> k).collect()]);
+    let rr = rs.as_ref().map(|r| [&r[0][..], &r[1][..]]);
+    encode_chain_p(&xs, rr, fs, window, mo, presets).into_iter().map(|f| { let mut o = Vec::with_capacity(f.len() + 2); o.push(10u8); o.push(k as u8); o.extend(f); o }).collect()
+}
+/// v1.2 wasted-LSB shift on/off (UPA_NO_WASTED=1 disables it in the encoder).
+pub static WASTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn unwrap_wasted<'a>(d: &'a [u8], n: usize, root: Option<[&[i64]; 2]>) -> Result<(u32, &'a [u8], Option<[Vec<i64>; 2]>)> {
+    if d.len() < 3 { return err("wasted-bits frame"); } let k = d[1] as u32; if k == 0 || k > 23 || d[2] == 10 { return err("bad wasted-bits shift"); }
+    let rs = match root { Some(r) => { if r[0].len() != n || r[1].len() != n { return err("root length"); } Some([r[0].iter().map(|&v| v >> k).collect(), r[1].iter().map(|&v| v >> k).collect()]) } None => None };
+    Ok((k, &d[2..], rs))
+}
 pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     use std::sync::atomic::Ordering::Relaxed;
     let n = x.len(); let nfr = (n + fs - 1) / fs;
@@ -526,6 +546,8 @@ fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Re
 /// Decode one int frame inside a segment chain (any mode; non-mode-8 frames reset carried state).
 pub fn decode_int_frame_ctx(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Result<Vec<i64>> {
     if d.first() == Some(&8) { return decode_st(d, n, root, ctx); }
+    if d.first() == Some(&10) { let (k, inner, rs) = unwrap_wasted(d, n, root)?; let rr = rs.as_ref().map(|r| [&r[0][..], &r[1][..]]);
+        return Ok(decode_int_frame_ctx(inner, n, rr, ctx)?.into_iter().map(|v| v.wrapping_shl(k)).collect()); }
     let x = decode_int_frame(d, n, root)?; ctx.reset_state(); ctx.push_hist(&x, root); Ok(x)
 }
 /// Level 1 stereo root as a segment chain: one stereo mode per segment, each substream a mode-8 chain.

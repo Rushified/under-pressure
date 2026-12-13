@@ -17,11 +17,16 @@ pub fn clock() -> f64 { 0.0 }
 pub const MAGIC: &[u8; 4] = b"UPA1";
 pub const FMT_INT24: u8 = 1;
 pub const FMT_F32: u8 = 2;
+/// v1.2: 16-bit PCM source. Samples are carried at 24-bit scale (x << 8, so the codec's wasted-LSB shift removes the
+/// padding); decoders write 16-bit output (x >> 8).
+pub const FMT_INT16: u8 = 3;
 pub const BR_ROOT: u8 = 0;
 pub const BR_CHANNEL: u8 = 1;
 pub const BR_SPATIAL: u8 = 2;
 pub const ROOT_DOWNMIX: u8 = 0;
 pub const ROOT_PAIR: u8 = 1;
+/// v1.2: 1-channel input; the root branch IS the mono channel (single chain), played as L = R = ch0.
+pub const ROOT_MONO: u8 = 2;
 pub const NONE16: u16 = 0xFFFF;
 const H0: u64 = 0xcbf29ce484222325;
 const HP: u64 = 0x100000001b3;
@@ -48,6 +53,8 @@ impl Header {
     pub fn seg_samples(&self) -> u64 { self.frame_size as u64 * self.frames_per_seg as u64 }
     pub fn index_len(&self) -> usize { self.nseg as usize * (8 + 8 * self.branches.len()) }
     pub fn bytes_per_sample(&self) -> usize { if self.format == FMT_F32 { 4 } else { 3 } }
+    /// Bits per sample of the original source PCM (16, 24 or 32 float).
+    pub fn source_bits(&self) -> u16 { match self.format { FMT_F32 => 32, FMT_INT16 => 16, _ => 24 } }
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::new(); b.extend_from_slice(MAGIC); b.extend(1u16.to_le_bytes()); b.extend(0u16.to_le_bytes()); b.extend(0u32.to_le_bytes());
         b.extend(self.sample_rate.to_le_bytes()); b.push(self.format); b.push(self.profile); b.extend(self.channels.to_le_bytes());
@@ -65,7 +72,7 @@ impl Header {
         if r.take(4)? != MAGIC { return err("not a .upa file"); }
         let ver = r.u16()?; if ver != 1 { return err("unsupported .upa version"); } r.u16()?; r.u32()?;
         let sample_rate = r.u32()?; let format = r.u8()?; let profile = r.u8()?; let channels = r.u16()?;
-        if profile != crate::PROFILE_LPC_RANS && profile != crate::PROFILE_LPC_RANS_V11 { return err("unsupported codec profile"); }
+        if profile != crate::PROFILE_LPC_RANS && profile != crate::PROFILE_LPC_RANS_V11 && profile != crate::PROFILE_V12 { return err("unsupported codec profile"); }
         let frame_size = r.u32()?; let frames_per_seg = r.u32()?; let total_samples = r.u64()?; let nseg = r.u32()?;
         let root_mode = r.u8()?; let root_a = r.u16()?; let root_b = r.u16()?; let root_pred = r.u8()? != 0;
         let nb = r.u32()? as usize; let mut branches = Vec::new();
@@ -76,7 +83,9 @@ impl Header {
         if frame_size == 0 || frames_per_seg == 0 { return err("bad frame size"); }
         // v1.1 hardening: bound every size before anything is allocated from it
         if frame_size > 1 << 20 || frames_per_seg > 1 << 16 || channels == 0 || channels > 4096 || branches.is_empty() || branches.len() > 8192 { return err("header limits"); }
-        if format != FMT_INT24 && format != FMT_F32 { return err("bad sample format"); }
+        if format != FMT_INT24 && format != FMT_F32 && format != FMT_INT16 { return err("bad sample format"); }
+        if (format == FMT_INT16 || root_mode == ROOT_MONO) && profile < crate::PROFILE_V12 { return err("v1.2 feature in an older profile"); }
+        if root_mode > ROOT_MONO || (root_mode == ROOT_MONO && channels != 1) { return err("bad root mode"); }
         if sample_rate == 0 || sample_rate > 16_000_000 { return err("bad sample rate"); }
         if branches[0].kind != BR_ROOT { return err("first branch must be the stereo root"); }
         for b in &branches { if b.kind > BR_SPATIAL || (b.kind != BR_ROOT && b.channel >= channels) { return err("bad branch"); } }
@@ -88,7 +97,7 @@ impl Header {
 
 /// Level 1 stereo root selection.
 /// - Auto (default): 2-channel input -> Pair(0, 1) (the stereo signal IS the root; no redundant Level 2 branches);
-///   mono and >2-channel input -> Downmix (unchanged v1.x behaviour).
+///   1-channel input -> v1.2 mono root (ROOT_MONO: the root IS ch0, no Level 2 branch); >2-channel input -> Downmix.
 /// - Downmix: an encoder-side stereo downmix is the root and every master channel is its own Level 2 branch.
 /// - Pair(a, b): master channels a and b are the root; the other channels are Level 2 branches.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -194,31 +203,33 @@ fn fold(hs: &[u64]) -> u32 { let mut s = H0; for &h in hs { s = (s ^ h).wrapping
 pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeStats> {
     let t0 = clock();
     let mut rdr = PcmReader::open(inp)?; let info = rdr.info.clone();
-    let format = if info.float && info.bits == 32 { FMT_F32 } else if !info.float && info.bits == 24 { FMT_INT24 } else { return err(format!("unsupported sample format: {}-bit float={}", info.bits, info.float)); };
+    let format = if info.float && info.bits == 32 { FMT_F32 } else if !info.float && info.bits == 24 { FMT_INT24 } else if !info.float && info.bits == 16 { FMT_INT16 } else { return err(format!("unsupported sample format: {}-bit float={}", info.bits, info.float)); };
     let nch = info.channels as usize; let sr = info.sample_rate; let th = o.threads.max(1);
     let mut total = info.data_len / info.block_align as u64;
     if let Some(s) = o.max_seconds { total = total.min((s * sr as f64).round() as u64); }
     let fs = ((sr as f64) * o.frame_ms / 1000.0).round().max(16.0) as usize;
     let seg = fs as u64 * o.seg_frames as u64; let nseg = ((total + seg - 1) / seg) as u32;
     let sp = match &o.spatial_json { Some(p) => Some(SpatialModel::build(&std::fs::read_to_string(p)?, nch)?), None => None };
-    let (root_mode, ra, rb) = match o.root.resolve(nch) { RootMode::Downmix | RootMode::Auto => (ROOT_DOWNMIX, NONE16, NONE16),
-        RootMode::Pair(a, b) => { if a as usize >= nch || b as usize >= nch || a == b { return err("bad root pair"); } (ROOT_PAIR, a, b) } };
-    let mut branches = vec![Branch { kind: BR_ROOT, level: 1, channel: NONE16, parent: NONE16, name: if root_mode == ROOT_PAIR { format!("L1 Stereo Root (ch{}+ch{})", ra, rb) } else { "L1 Stereo Root (downmix)".into() } }];
+    let is_int = format != FMT_F32;
+    let mono_root = nch == 1 && o.root == RootMode::Auto;
+    let (root_mode, ra, rb) = if mono_root { (ROOT_MONO, 0u16, 0u16) } else { match o.root.resolve(nch) { RootMode::Downmix | RootMode::Auto => (ROOT_DOWNMIX, NONE16, NONE16),
+        RootMode::Pair(a, b) => { if a as usize >= nch || b as usize >= nch || a == b { return err("bad root pair"); } (ROOT_PAIR, a, b) } } };
+    let mut branches = vec![Branch { kind: BR_ROOT, level: 1, channel: NONE16, parent: NONE16, name: if root_mode == ROOT_MONO { "L1 Mono Root (ch0)".into() } else if root_mode == ROOT_PAIR { format!("L1 Stereo Root (ch{}+ch{})", ra, rb) } else { "L1 Stereo Root (downmix)".into() } }];
     let mut ch_branch = vec![0u16; nch];
-    for c in 0..nch { if root_mode == ROOT_PAIR && (c as u16 == ra || c as u16 == rb) { continue; } ch_branch[c] = branches.len() as u16; branches.push(Branch { kind: BR_CHANNEL, level: 2, channel: c as u16, parent: 0, name: format!("L2 ch{}", c) }); }
+    for c in 0..nch { if root_mode == ROOT_MONO || root_mode == ROOT_PAIR && (c as u16 == ra || c as u16 == rb) { continue; } ch_branch[c] = branches.len() as u16; branches.push(Branch { kind: BR_CHANNEL, level: 2, channel: c as u16, parent: 0, name: format!("L2 ch{}", c) }); }
     let n_audio = branches.len();
     let leaf_chans: Vec<u16> = sp.as_ref().map(|s| s.leaf_channels()).unwrap_or_default();
     for &c in &leaf_chans { branches.push(Branch { kind: BR_SPATIAL, level: 3, channel: c, parent: ch_branch[c as usize], name: format!("L3 spatial ch{}", c) }); }
     let mut dm = if root_mode == ROOT_DOWNMIX { Some(Downmix::new(nch, &o.layout_az, sp.as_ref())) } else { None };
-    if let Some(d) = &mut dm { if format == FMT_INT24 {
+    if let Some(d) = &mut dm { if is_int {
         d.master = 1.0; let mut peak = 0f64;
         for s in 0..nseg as u64 { let st = s * seg; let cnt = (total - st).min(seg) as usize; let sg = rdr.read_seg(st, cnt, th)?; let (l, r) = d.mix(&sg, st, cnt, sr, th);
             for v in l.iter().chain(r.iter()) { peak = peak.max(v.abs()); } }
         d.master = if peak > 0.0 { (8388607.0 * 0.98 / peak).min(1.0) } else { 1.0 };
     } }
     let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
-    let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_LPC_RANS_V11, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
-        total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, root_pred: o.root_pred && format == FMT_INT24, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
+    let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_V12, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
+        total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, root_pred: o.root_pred && is_int && root_mode != ROOT_MONO, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
     let hb = hdr.to_bytes(); let il = hdr.index_len();
     let mut file = File::create(outp)?; file.write_all(&hb)?; file.write_all(&vec![0u8; il])?;
     let mut pos = (hb.len() + il) as u64;
@@ -229,7 +240,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let mut index: Vec<u8> = Vec::with_capacity(il); let mut lms_cnt = [0u64; 9]; let mut br_tot = vec![0u64; branches.len()];
     // v1.1 mode 8: int branches are coded as whole (branch, segment) chains; several segments are batched so that
     // every thread has work (chains are sequential inside, independent across branches and segments).
-    let stateful_int = format == FMT_INT24;
+    let stateful_int = is_int;
     let seg_mem = (seg as usize).saturating_mul(nch + 2).saturating_mul(16).max(1);
     let kb_max = if stateful_int { ((4 * th + n_audio - 1) / n_audio.max(1)).clamp(1, 8).min((768usize << 20) / seg_mem).max(1) } else { 1 };
     let mut s0 = 0u64;
@@ -240,7 +251,8 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         let st = s * seg; let cnt = (total - st).min(seg) as usize;
         let chans = rdr.read_seg(st, cnt, th)?;
         let root = match (&dm, &chans) {
-            (Some(d), Seg::I(_)) => { let (l, r) = d.mix(&chans, st, cnt, sr, th); let cv = |v: Vec<f64>| v.into_iter().map(|x| (x.round() as i64).clamp(-8388608, 8388607)).collect(); RootSig::I(cv(l), cv(r)) }
+            (Some(d), Seg::I(_)) => { let (l, r) = d.mix(&chans, st, cnt, sr, th); let q = if format == FMT_INT16 { 256.0 } else { 1.0 };
+                let cv = |v: Vec<f64>| v.into_iter().map(|x| (((x / q).round() * q) as i64).clamp(-8388608, 8388607)).collect(); RootSig::I(cv(l), cv(r)) }
             (Some(d), Seg::F(_)) => { let (l, r) = d.mix(&chans, st, cnt, sr, th); let cv = |v: Vec<f64>| v.into_iter().map(|x| (x as f32).to_bits()).collect(); RootSig::F(cv(l), cv(r)) }
             (None, Seg::I(v)) => RootSig::I(v[ra as usize].clone(), v[rb as usize].clone()),
             (None, Seg::F(v)) => RootSig::F(v[ra as usize].clone(), v[rb as usize].clone()),
@@ -253,6 +265,8 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
             let (si, b) = (ti % bref.len(), ti / bref.len()); let (_, cnt, chans, root) = &bref[si]; let cnt = *cnt; let nfr = (cnt + fs - 1) / fs;
             let fr = |k: usize| (k * fs, (k * fs + fs).min(cnt));
             match (root, chans) {
+                (RootSig::I(l, _), Seg::I(_)) if b == 0 && root_mode == ROOT_MONO => {
+                    frame::encode_chain(l, None, fs, &window, mo, ip).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &l[a..e])) }).collect::<Vec<_>>() }
                 (RootSig::I(l, r), Seg::I(v)) => if b == 0 {
                     frame::encode_root_chain(l, r, fs, &window, mo, ip).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &r[a..e])) }).collect::<Vec<_>>()
                 } else { let c = brs[b].channel as usize; let rt = if rp { Some([&l[..], &r[..]]) } else { None };
@@ -267,6 +281,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     } else if frame::FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed) { batch.iter().map(|(_, cnt, chans, root)| { let cnt = *cnt;
         let fr = |k: usize| (k * fs, (k * fs + fs).min(cnt)); let nfr = (cnt + fs - 1) / fs;
         let per = par_map(n_audio, th, |b| -> Vec<(Vec<u8>, u64)> { match (root, chans) {
+            (RootSig::F(l, _), _) if b == 0 && root_mode == ROOT_MONO => frame::encode_float_chain(l, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(h_f(H0, &l[a..e]), &l[a..e])) }).collect(),
             (RootSig::F(l, r), _) if b == 0 => (0..nfr).map(|k| { let (a, e) = fr(k); (frame::encode_root_float(&l[a..e], &r[a..e], &window, mo), h_f(h_f(H0, &l[a..e]), &r[a..e])) }).collect(),
             (_, Seg::F(v)) => { let c = branches[b].channel as usize; frame::encode_float_chain(&v[c], fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
             _ => unreachable!() } });
@@ -276,7 +291,10 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         let tasks: Vec<(usize, usize)> = (0..n_audio).flat_map(|b| (0..nfr).map(move |fi| (b, fi))).collect();
         par_map(tasks.len(), th, |ti| {
             let (b, fi) = tasks[ti]; let a = fi * fs; let e = (a + fs).min(cnt);
-            if b == 0 { match root {
+            if b == 0 && root_mode == ROOT_MONO { match root {
+                RootSig::I(l, _) => (frame::encode_int_frame(&l[a..e], None, &window, mo), h_i(h_i(H0, &l[a..e]), &l[a..e])),
+                RootSig::F(l, _) => (frame::encode_float_frame(&l[a..e], &window, mo), h_f(h_f(H0, &l[a..e]), &l[a..e])) } }
+            else if b == 0 { match root {
                 RootSig::I(l, r) => (frame::encode_root_int(&l[a..e], &r[a..e], &window, mo), h_i(h_i(H0, &l[a..e]), &r[a..e])),
                 RootSig::F(l, r) => (frame::encode_root_float(&l[a..e], &r[a..e], &window, mo), h_f(h_f(H0, &l[a..e]), &r[a..e])) } }
             else { let c = branches[b].channel as usize; match chans {
@@ -395,6 +413,7 @@ impl UpaFile {
     pub fn set_root_hint(&mut self, seg: u32, l: Chan, r: Chan) { self.root_hint = Some((seg, l, r)); }
     pub fn branch_of_channel(&self, c: u16) -> Option<usize> {
         if self.hdr.root_mode == ROOT_PAIR && (c == self.hdr.root_a || c == self.hdr.root_b) { return Some(0); }
+        if self.hdr.root_mode == ROOT_MONO { return if c == 0 { Some(0) } else { None }; }
         self.hdr.branches.iter().position(|b| b.kind == BR_CHANNEL && b.channel == c)
     }
     pub fn decode(&mut self, sel: &[Sel], threads: usize, want_spatial: bool, sink: &mut dyn FnMut(u64, &[Chan]) -> Result<()>) -> Result<DecodeStats> {
@@ -457,6 +476,10 @@ impl UpaFile {
                     let mut hs = vec![]; let (mut ca, mut cb) = (frame::Ctx::default(), frame::Ctx::default());
                     let (mut l, mut r) = if flt { (Chan::F(Vec::with_capacity(*cnt)), Chan::F(Vec::with_capacity(*cnt))) } else { (Chan::I(Vec::with_capacity(*cnt)), Chan::I(Vec::with_capacity(*cnt))) };
                     for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs);
+                        if hdr.root_mode == ROOT_MONO { match (&mut l, &mut r) {
+                            (Chan::F(l), Chan::F(r)) => { let a = frame::decode_float_frame_ctx(d, n, &mut ca)?; hs.push(h_f(h_f(H0, &a), &a)); l.extend_from_slice(&a); r.extend(a); }
+                            (Chan::I(l), Chan::I(r)) => { let a = frame::decode_int_frame_ctx(d, n, None, &mut ca)?; hs.push(h_i(h_i(H0, &a), &a)); l.extend_from_slice(&a); r.extend_from_slice(&a); if use_rt { pg.publish(fi, a.clone(), a); } }
+                            _ => unreachable!() } continue; }
                         match (&mut l, &mut r) {
                             (Chan::F(l), Chan::F(r)) => { let (a, b) = frame::decode_root_float(d, n)?; hs.push(h_f(h_f(H0, &a), &b)); l.extend(a); r.extend(b); }
                             (Chan::I(l), Chan::I(r)) => { let (a, b) = frame::decode_root_int_ctx(d, n, &mut ca, &mut cb)?; hs.push(h_i(h_i(H0, &a), &b)); l.extend_from_slice(&a); r.extend_from_slice(&b); if use_rt { pg.publish(fi, a, b); } }
@@ -535,9 +558,10 @@ impl UpaFile {
 pub fn decode_upafile_to_file(u: &mut UpaFile, out: &str, sel: &[Sel], raw: bool, threads: usize) -> Result<DecodeStats> {
     let nout: usize = sel.iter().map(|s| if *s == Sel::Root { 2 } else { 1 }).sum();
     let mut w: Box<dyn Write> = if out == "-" { Box::new(BufWriter::with_capacity(1 << 22, std::io::stdout())) } else { Box::new(BufWriter::with_capacity(1 << 22, File::create(out)?)) };
-    if !raw { let f = u.hdr.format == FMT_F32; wav::write_header(&mut *w, nout as u16, u.hdr.sample_rate, f, if f { 32 } else { 24 }, u.hdr.total_samples)?; }
+    let b16 = u.hdr.format == FMT_INT16;
+    if !raw { let f = u.hdr.format == FMT_F32; wav::write_header(&mut *w, nout as u16, u.hdr.sample_rate, f, u.hdr.source_bits(), u.hdr.total_samples)?; }
     let mut buf = Vec::new();
-    let st = u.decode(sel, threads, false, &mut |_, chs| { buf.clear(); interleave(chs, &mut buf); w.write_all(&buf)?; Ok(()) })?;
+    let st = u.decode(sel, threads, false, &mut |_, chs| { buf.clear(); if b16 { interleave16(chs, &mut buf) } else { interleave(chs, &mut buf) }; w.write_all(&buf)?; Ok(()) })?;
     w.flush()?; Ok(st)
 }
 fn dummy_header() -> Header { Header { sample_rate: 0, format: 0, profile: 1, channels: 0, frame_size: 1, frames_per_seg: 1, total_samples: 0, nseg: 0, root_mode: 0, root_a: 0, root_b: 0, root_pred: false, branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 } }
@@ -546,7 +570,20 @@ fn dummy_header() -> Header { Header { sample_rate: 0, format: 0, profile: 1, ch
 pub fn interleave(chs: &[Chan], out: &mut Vec<u8>) {
     if chs.is_empty() { return; }
     let n = match &chs[0] { Chan::I(v) => v.len(), Chan::F(v) => v.len() };
-    for t in 0..n { for c in chs { match c { Chan::I(v) => { let x = v[t] as i32; out.extend_from_slice(&x.to_le_bytes()[0..3]); } Chan::F(v) => out.extend_from_slice(&v[t].to_le_bytes()) } } }
+    let nc = chs.len();
+    // v1.2 decode speed: write each channel with a fixed stride into a pre-sized buffer (no per-sample match / push)
+    let bps = match &chs[0] { Chan::I(_) => 3, Chan::F(_) => 4 }; let base = out.len(); out.resize(base + n * nc * bps, 0);
+    let o = &mut out[base..];
+    for (ci, c) in chs.iter().enumerate() { match c {
+        Chan::I(v) => for (t, &x) in v.iter().enumerate().take(n) { let p = (t * nc + ci) * bps; let b = (x as i32).to_le_bytes(); o[p] = b[0]; o[p + 1] = b[1]; o[p + 2] = b[2]; },
+        Chan::F(v) => for (t, &x) in v.iter().enumerate().take(n) { let p = (t * nc + ci) * bps; o[p..p + 4].copy_from_slice(&x.to_le_bytes()); } } }
+}
+/// v1.2: interleave FMT_INT16 channels (24-bit-scale samples) to 16-bit little-endian PCM.
+pub fn interleave16(chs: &[Chan], out: &mut Vec<u8>) {
+    if chs.is_empty() { return; }
+    let n = match &chs[0] { Chan::I(v) => v.len(), Chan::F(v) => v.len() }; let nc = chs.len();
+    let base = out.len(); out.resize(base + n * nc * 2, 0); let o = &mut out[base..];
+    for (ci, c) in chs.iter().enumerate() { if let Chan::I(v) = c { for (t, &x) in v.iter().enumerate().take(n) { let p = (t * nc + ci) * 2; o[p..p + 2].copy_from_slice(&((x >> 8) as i16).to_le_bytes()); } } }
 }
 /// Decode a selection to a WAV file (or raw PCM when raw=true). Returns decode stats.
 pub fn decode_to_file(upa: &str, out: &str, sel: &[Sel], raw: bool, threads: usize) -> Result<DecodeStats> {

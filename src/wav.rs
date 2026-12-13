@@ -43,6 +43,8 @@ impl PcmReader {
         let b = &buf;
         if self.info.float {
             Ok(Seg::F(crate::par::par_map(nch, threads, |c| (0..cnt).map(|t| { let o = t * ba + c * 4; u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }).collect())))
+        } else if self.info.bits == 16 {
+            Ok(Seg::I(crate::par::par_map(nch, threads, |c| (0..cnt).map(|t| { let o = t * ba + c * 2; (i16::from_le_bytes([b[o], b[o + 1]]) as i64) << 8 }).collect())))
         } else {
             Ok(Seg::I(crate::par::par_map(nch, threads, |c| (0..cnt).map(|t| { let o = t * ba + c * 3; ((((b[o] as u32) | (b[o + 1] as u32) << 8 | (b[o + 2] as u32) << 16) << 8) as i32 >> 8) as i64 }).collect())))
         }
