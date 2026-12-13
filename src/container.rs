@@ -165,7 +165,7 @@ impl EncodeOptions {
     ///           (bed pair vs downmix for integer spatial); the smallest file wins, so max never trails default.
     pub fn plans(&self, bits: u16, float: bool, nch: usize, bed_pair: Option<(u16, u16)>) -> Vec<EncodeOptions> {
         let _ = bed_pair;
-        let long = (16384.0 / 96.0, 6u32); let mid = (8192.0 / 96.0, 12u32); let short = (20.0, 50u32);
+        let long = (16384.0 / 96.0, 6u32); let long24 = (16384.0 / 96.0, 24u32); let mid = (8192.0 / 96.0, 12u32); let short = (20.0, 50u32);
         let mk = |g: (f64, u32), p: Vec<u8>, ss: u8| { let mut o = self.clone(); o.frame_ms = g.0; o.seg_frames = g.1; if o.lms_presets.is_none() { o.lms_presets = Some(p); } o.stereo_search = ss; o.material_tuning = false; o };
         // R5: max searches every preset (1-15, incl. the magnitude-adaptive 12/14/15); fast/default add preset 12.
         let all: Vec<u8> = (1..=crate::lms::PRESETS7.len() as u8).collect(); let f16: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8, 12];
@@ -173,7 +173,8 @@ impl EncodeOptions {
             Level::Fast => if bits == 16 { vec![mk(long, f16, 1)] } else { vec![mk(short, vec![1, 2, 3, 4, 5], 1)] },
             Level::Default => if bits == 16 { vec![mk(long, vec![1, 2, 3, 4, 5, 6, 12], 1)] } else if float { vec![mk(short, vec![1, 2, 3, 5], 1)] } else { vec![mk(short, vec![1, 2, 3, 4, 5, 6, 7, 15], 1)] },
             // max: every geometry, full presets, probe + estimate stereo modes fully coded; plans run concurrently
-            Level::Max => if float && nch > 2 { vec![mk(short, all.clone(), 2), mk(long, all, 2)] } else { vec![mk(long, all.clone(), 2), mk(mid, all.clone(), 2), mk(short, all, 2)] },
+            // R5: max adds a long-segment plan (170.7 ms x 24 = 4 s chains) so the 1-2k-tap LMS stages converge further
+            Level::Max => if float && nch > 2 { vec![mk(short, all.clone(), 2), mk(long, all, 2)] } else { vec![mk(long, all.clone(), 2), mk(long24, all.clone(), 2), mk(mid, all.clone(), 2), mk(short, all, 2)] },
         }
     }
     /// Effective LMS presets for 24-bit integer chains: lms_presets > UPA_ST_PRESETS > level.
