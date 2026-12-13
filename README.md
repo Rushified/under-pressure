@@ -84,6 +84,23 @@ upa_close(r);
 
 Only the byte ranges of the selected branches are read from disk. A C test lives in `ctest/test.c`.
 
+### Streaming ABI (v0.2, additive)
+
+For media frameworks (FFmpeg, VLC, DAWs, HTTP players) the same header also exports caller-supplied I/O, per-segment decode and a packet decoder - no temp files, no whole-file decode:
+
+```c
+static int32_t my_read(void *o, uint64_t off, void *buf, size_t len) { /* pread / avio / stream_t / HTTP Range */ }
+UpaIO io = { ctx, file_size, my_read, NULL };
+UpaReader *r = upa_open_io(&io);                  // reads only the header + index
+int32_t sel[] = { -1 };                           // Level 1 stereo root (or master channel indices)
+uint64_t n;  size_t cap = (size_t)upa_segment_samples(r) * 2 * 3;  uint8_t *pcm = malloc(cap);
+upa_decode_segment(r, 5, sel, 1, pcm, cap, &n);   // seek = pick a segment; reads only that segment's branches
+printf("%llu bytes read so far", (unsigned long long)upa_bytes_read(r));
+upa_close(r);
+```
+
+Output is interleaved packed little-endian PCM exactly as in a WAV data chunk (3 bytes int24 / 4 bytes float32). `upa_dec_open/upa_dec_packet_info/upa_dec_decode/upa_dec_close` decode the "UPK1" segment packets produced by the FFmpeg demuxer (output: 32-bit words, int24 MSB-aligned or float). Contract: `integrations/ffmpeg/include/underpressure_ext.h`; tests: `tests/streaming.rs`.
+
 ## Live player
 
 `docs/` is a dependency-free page (GitHub Pages from `main /docs`) built for a Tesla touchscreen (landscape, dark, 56–96 px tap targets) and Android phones:

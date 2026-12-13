@@ -262,8 +262,16 @@ pub enum Sel { Root, Ch(u16) }
 pub enum Chan { I(Vec<i64>), F(Vec<u32>) }
 #[derive(Debug, Default, Clone)]
 pub struct DecodeStats { pub bytes_read: u64, pub reads: u64, pub secs: f64, pub samples: u64, pub spatial_json: Option<String> }
-enum Src { F(File), M(Vec<u8>) }
-pub struct UpaFile { f: Src, pub hdr: Header, pub file_len: u64, pub index: Vec<(u64, Vec<(u32, u32)>)>, pub bytes_read: u64, pub reads: u64 }
+/// Caller-supplied random-access byte source (FFmpeg AVIOContext, VLC stream_t, HTTP Range reader, ...).
+/// Only the header, the index and the selected branch byte ranges of the requested segments are ever read.
+pub trait ReadAt: Send {
+    /// Fill buf with the bytes at absolute offset off (exactly buf.len() bytes).
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> std::io::Result<()>;
+}
+enum Src { F(File), M(Vec<u8>), Io(Box<dyn ReadAt>), Pkt(Vec<u8>) }
+/// Index entry of one segment: (absolute offset of its first branch blob, per-branch (length, checksum)).
+pub type SegEntry = (u64, Vec<(u32, u32)>);
+pub struct UpaFile { f: Src, pub hdr: Header, pub file_len: u64, pub index: Vec<SegEntry>, pub bytes_read: u64, pub reads: u64, pkt_entry: Option<(usize, SegEntry)> }
 impl UpaFile {
     pub fn open(path: &str) -> Result<UpaFile> {
         let f = File::open(path)?; let file_len = f.metadata()?.len();
@@ -271,8 +279,18 @@ impl UpaFile {
     }
     /// Open a .upa held in memory (used by the WebAssembly build). Byte accounting still counts only the ranges the decoder touches.
     pub fn from_bytes(buf: Vec<u8>) -> Result<UpaFile> { let n = buf.len() as u64; UpaFile::with_src(Src::M(buf), n) }
+    /// Open through a caller-supplied byte source of size file_len (u64::MAX = unknown). Reads only header + index here.
+    pub fn from_reader(r: Box<dyn ReadAt>, file_len: u64) -> Result<UpaFile> { UpaFile::with_src(Src::Io(r), file_len) }
+    /// Packet-decoder context: only the header bytes are known; segment data arrives later via decode_packet_segment().
+    pub fn for_packets(header: &[u8]) -> Result<UpaFile> {
+        if header.len() < 12 || &header[0..4] != MAGIC { return err("not a .upa header"); }
+        let hl = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        if hl < 12 || hl > header.len() { return err("bad header length"); }
+        let hdr = Header::from_bytes(&header[..hl])?;
+        Ok(UpaFile { f: Src::Pkt(vec![]), hdr, file_len: 0, index: vec![], bytes_read: 0, reads: 0, pkt_entry: None })
+    }
     fn with_src(f: Src, file_len: u64) -> Result<UpaFile> {
-        let mut u = UpaFile { f, hdr: Header::from_bytes(&[0u8; 0]).unwrap_or_else(|_| dummy_header()), file_len, index: vec![], bytes_read: 0, reads: 0 };
+        let mut u = UpaFile { f, hdr: Header::from_bytes(&[0u8; 0]).unwrap_or_else(|_| dummy_header()), file_len, index: vec![], bytes_read: 0, reads: 0, pkt_entry: None };
         let h12 = u.read_at(0, 12)?; if &h12[0..4] != MAGIC { return err("not a .upa file"); }
         let hl = u32::from_le_bytes(h12[8..12].try_into().unwrap()) as usize;
         if hl < 12 || hl as u64 > file_len { return err("bad header length"); } let rest = u.read_at(12, hl - 12)?; let mut hb = h12; hb.extend(rest);
@@ -287,7 +305,11 @@ impl UpaFile {
     fn read_at(&mut self, off: u64, len: usize) -> Result<Vec<u8>> {
         let b = match &mut self.f {
             Src::F(f) => { f.seek(SeekFrom::Start(off))?; let mut b = vec![0u8; len]; f.read_exact(&mut b)?; b }
-            Src::M(m) => { let a = off as usize; if a.checked_add(len).map_or(true, |e| e > m.len()) { return err("read past end of .upa"); } m[a..a + len].to_vec() } };
+            Src::M(m) | Src::Pkt(m) => { let a = off as usize; if a.checked_add(len).map_or(true, |e| e > m.len()) { return err("read past end of .upa"); } m[a..a + len].to_vec() }
+            Src::Io(r) => {
+                if self.file_len != u64::MAX && off.checked_add(len as u64).map_or(true, |e| e > self.file_len) { return err("read past end of .upa"); }
+                if len > 1 << 31 { return err("read too large"); }
+                let mut b = vec![0u8; len]; r.read_at(off, &mut b).map_err(|e| UpaError(format!("io: {}", e)))?; b } };
         self.bytes_read += len as u64; self.reads += 1; Ok(b)
     }
     pub fn branch_of_channel(&self, c: u16) -> Option<usize> {
@@ -325,7 +347,7 @@ impl UpaFile {
             let mut segs: Vec<(usize, u64, usize, usize, Vec<(u32, u32)>, Vec<Option<Vec<u8>>>)> = Vec::with_capacity(ke - s);
             for si in s..ke {
                 let st = si as u64 * seg; let cnt = (hdr.total_samples - st).min(seg) as usize; let nfr = (cnt + fs - 1) / fs;
-                let (soff, ent) = self.index[si].clone();
+                let (soff, ent) = match &self.pkt_entry { Some((ps, e)) if *ps == si => e.clone(), Some(_) => return err("segment not in packet"), None => self.index[si].clone() };
                 let mut offs = vec![0u64; nb]; let mut o = soff; for b in 0..nb { offs[b] = o; o += ent[b].0 as u64; }
                 let mut blobs: Vec<Option<Vec<u8>>> = vec![None; nb];
                 let mut b = 0;
@@ -389,6 +411,41 @@ impl UpaFile {
         Ok(DecodeStats { bytes_read: self.bytes_read - b0, reads: self.reads - r0, secs: clock() - t0, samples, spatial_json })
     }
 }
+impl UpaFile {
+    /// Branches a selection needs (selected channel branches, plus the root when selected or used as predictor).
+    pub fn needed_branches(&self, sel: &[Sel]) -> Result<Vec<bool>> {
+        let nb = self.hdr.branches.len(); let mut need = vec![false; nb];
+        let any_ch = sel.iter().any(|s| matches!(s, Sel::Ch(_)));
+        need[0] = sel.contains(&Sel::Root) || (self.hdr.root_pred && any_ch);
+        for s in sel { if let Sel::Ch(c) = s { match self.branch_of_channel(*c) { Some(b) => need[b] = true, None => return err(format!("no such channel {}", c)) } } }
+        Ok(need)
+    }
+    /// Samples per channel in segment seg.
+    pub fn segment_len(&self, seg: u32) -> u64 { let s = self.hdr.seg_samples(); (self.hdr.total_samples.saturating_sub(seg as u64 * s)).min(s) }
+    /// Decode one segment from caller-supplied branch blobs (packet decoder). blobs[b] = Some((data, checksum)) for every
+    /// branch carried by the packet; every branch the selection needs must be present. Same predictor chain and checksum
+    /// verification as decode_range(), so the output is bit-identical.
+    pub fn decode_packet_segment(&mut self, seg: u32, sel: &[Sel], blobs: Vec<Option<(Vec<u8>, u32)>>, sink: &mut dyn FnMut(u64, &[Chan]) -> Result<()>) -> Result<DecodeStats> {
+        let nb = self.hdr.branches.len(); if blobs.len() != nb { return err("bad branch table"); }
+        if seg >= self.hdr.nseg { return err("segment out of range"); }
+        let need = self.needed_branches(sel)?;
+        for b in 0..nb { if need[b] && blobs[b].is_none() { return err(format!("packet is missing branch {}", b)); } }
+        let mut data = Vec::new(); let mut ent = vec![(0u32, 0u32); nb];
+        for (b, x) in blobs.into_iter().enumerate() { if let Some((d, ck)) = x { if d.len() > u32::MAX as usize { return err("branch too large"); } ent[b] = (d.len() as u32, ck); data.extend_from_slice(&d); } }
+        self.f = Src::Pkt(data); self.pkt_entry = Some((seg as usize, (0, ent)));
+        let r = self.decode_range(sel, crate::par::threads_default(), false, seg, seg + 1, sink);
+        self.f = Src::Pkt(vec![]); self.pkt_entry = None; r
+    }
+}
+/// Decode a selection of an already-open file to a WAV file (or raw PCM when raw=true).
+pub fn decode_upafile_to_file(u: &mut UpaFile, out: &str, sel: &[Sel], raw: bool, threads: usize) -> Result<DecodeStats> {
+    let nout: usize = sel.iter().map(|s| if *s == Sel::Root { 2 } else { 1 }).sum();
+    let mut w: Box<dyn Write> = if out == "-" { Box::new(BufWriter::with_capacity(1 << 22, std::io::stdout())) } else { Box::new(BufWriter::with_capacity(1 << 22, File::create(out)?)) };
+    if !raw { let f = u.hdr.format == FMT_F32; wav::write_header(&mut *w, nout as u16, u.hdr.sample_rate, f, if f { 32 } else { 24 }, u.hdr.total_samples)?; }
+    let mut buf = Vec::new();
+    let st = u.decode(sel, threads, false, &mut |_, chs| { buf.clear(); interleave(chs, &mut buf); w.write_all(&buf)?; Ok(()) })?;
+    w.flush()?; Ok(st)
+}
 fn dummy_header() -> Header { Header { sample_rate: 0, format: 0, profile: 1, channels: 0, frame_size: 1, frames_per_seg: 1, total_samples: 0, nseg: 0, root_mode: 0, root_a: 0, root_b: 0, root_pred: false, branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 } }
 
 /// Interleave decoded channels to little-endian PCM bytes (24-bit int or 32-bit float).
@@ -400,10 +457,5 @@ pub fn interleave(chs: &[Chan], out: &mut Vec<u8>) {
 /// Decode a selection to a WAV file (or raw PCM when raw=true). Returns decode stats.
 pub fn decode_to_file(upa: &str, out: &str, sel: &[Sel], raw: bool, threads: usize) -> Result<DecodeStats> {
     let mut u = UpaFile::open(upa)?;
-    let nout: usize = sel.iter().map(|s| if *s == Sel::Root { 2 } else { 1 }).sum();
-    let mut w: Box<dyn Write> = if out == "-" { Box::new(BufWriter::with_capacity(1 << 22, std::io::stdout())) } else { Box::new(BufWriter::with_capacity(1 << 22, File::create(out)?)) };
-    if !raw { let f = u.hdr.format == FMT_F32; wav::write_header(&mut *w, nout as u16, u.hdr.sample_rate, f, if f { 32 } else { 24 }, u.hdr.total_samples)?; }
-    let mut buf = Vec::new();
-    let st = u.decode(sel, threads, false, &mut |_, chs| { buf.clear(); interleave(chs, &mut buf); w.write_all(&buf)?; Ok(()) })?;
-    w.flush()?; Ok(st)
+    decode_upafile_to_file(&mut u, out, sel, raw, threads)
 }
