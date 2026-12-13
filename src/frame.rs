@@ -482,7 +482,7 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
     }
     // pass 1: per-frame LPC choice, warm-history residual, coefficient reuse
     let mut ctx = Ctx::default(); let mut e1: Vec<i64> = Vec::with_capacity(n);
-    let mut meta: Vec<(u8, i64, Option<(Vec<i32>, u32)>, Option<(u8, Vec<i32>)>)> = Vec::with_capacity(nfr);
+    let mut meta: Vec<(u8, i64, Option<(Vec<i32>, u32)>, Option<(u8, Vec<Vec<i32>>)>)> = Vec::with_capacity(nfr);
     let jx_taps = jx_k();
     for k in 0..nfr {
         let a = k * fs; let e = (a + fs).min(n); let xf = &x[a..e]; let rf = rs(a, e);
@@ -498,14 +498,19 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
         let (mut sel, mut cc, mut xinfo) = (pr.sel, pr.cc, None);
         if let (Some(r), true) = (rf, jx_taps > 0) {
             let cur = cost_est(&res) + own.as_ref().map_or(0, |(c, _)| c.len() as u64 * coef_width(c) as u64 + 16);
-            let mut best: Option<(u64, Vec<i64>, Vec<i32>, u32, u8, Vec<i32>)> = None;
+            let mut best: Option<(u64, Vec<i64>, Vec<i32>, u32, u8, Vec<Vec<i32>>)> = None;
             let nx = if std::ptr::eq(r[0].as_ptr(), r[1].as_ptr()) { 1 } else { 2 };
             let p = pr.co.len().clamp(8, 32);
-            for xs in 0..nx { let ah = &ctx.rh[xs];
-                if let Some((co2, d2, sh2)) = solve_joint(&ctx.hist, xf, ah, r[xs], p, jx_taps) {
-                    let res2 = residual_jx(&ctx.hist, xf, &co2, sh2, ah, r[xs], &d2);
-                    let c2 = cost_est(&res2) + co2.len() as u64 * coef_width(&co2) as u64 + d2.len() as u64 * coef_width(&d2) as u64 + 40;
-                    if c2 < cur && best.as_ref().map_or(true, |b| c2 < b.0) { best = Some((c2, res2, co2, sh2, xs as u8 + 1, d2)); } } }
+            // xsel 1 / 2: one root channel; xsel 3 (R4): both root channels (L2 channels of surround / spatial files)
+            let opts: &[u8] = if nx == 2 { &[1, 2, 3] } else { &[1] };
+            for &xs in opts { let ids: Vec<usize> = if xs == 3 { vec![0, 1] } else { vec![xs as usize - 1] };
+                let ax: Vec<(&[i64], &[i64])> = ids.iter().map(|&q| (&ctx.rh[q][..], r[q])).collect();
+                let k = if xs == 3 { (jx_taps / 2).max(4) } else { jx_taps };
+                if let Some((co2, d2, sh2)) = solve_joint(&ctx.hist, xf, &ax, p, k) {
+                    let xa: Vec<JxAux> = ids.iter().zip(&d2).map(|(&q, d)| (&ctx.rh[q][..], r[q], &d[..])).collect();
+                    let res2 = residual_jx(&ctx.hist, xf, &co2, sh2, &xa);
+                    let c2 = cost_est(&res2) + co2.len() as u64 * coef_width(&co2) as u64 + d2.iter().map(|d| d.len() as u64 * coef_width(d) as u64).sum::<u64>() + 40;
+                    if c2 < cur && best.as_ref().map_or(true, |b| c2 < b.0) { best = Some((c2, res2, co2, sh2, xs, d2)); } } }
             if let Some((_, r2, co2, sh2, xs, d2)) = best { res = r2; own = Some((co2.clone(), sh2)); ctx.coefs = Some((co2, sh2)); sel = 0; cc = 0; xinfo = Some((xs, d2)); }
         }
         meta.push((sel, cc, own, xinfo)); e1.extend(res); ctx.push_hist(xf, rf);
@@ -536,7 +541,7 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
         let flags = (own.is_none() as u8) | ((reuse_t as u8) << 1) | ((carry as u8) << 2) | ((xinfo.is_some() as u8) << 3) | (preset << 4);
         let mut o = vec![8u8, flags, *sel]; if *sel > 0 { put_uv(&mut o, zz(*cc)); }
         if let Some((co, sh)) = own { o.push(co.len() as u8); if !co.is_empty() { o.push(*sh as u8); pack_coefs(&mut o, co); } }
-        if let Some((xs, d2)) = xinfo { o.push(*xs); o.push(d2.len() as u8); pack_coefs(&mut o, d2); }
+        if let Some((xs, d2)) = xinfo { o.push(*xs); o.push(d2[0].len() as u8); for d in d2 { pack_coefs(&mut o, d); } }
         o.push((r | (kk << 4)) as u8); if !carry { put_uv(&mut o, mean); }
         if !reuse_t { write_table(&mut o, lo, &qs); tab = Some(fo); }
         rans_encode(&vs, tab.as_ref().unwrap(), &mut o);
@@ -554,7 +559,8 @@ fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Re
         let order = byte(d, &mut pos)? as usize; if order > 32 { return err("bad order"); }
         if order == 0 { (vec![], 0) } else { let sh = byte(d, &mut pos)? as u32; if sh > 30 { return err("bad shift"); } (unpack_coefs(d, &mut pos, order)?, sh) } };
     let jx = if fl & 8 != 0 { if fl & 1 != 0 || sel != 0 { return err("bad JX frame"); } let xs = byte(d, &mut pos)?; let k = byte(d, &mut pos)? as usize;
-        if xs == 0 || xs > 2 || k == 0 || k > 32 { return err("bad JX params"); } Some((xs, unpack_coefs(d, &mut pos, k)?)) } else { None };
+        if xs == 0 || xs > 3 || k == 0 || k > 32 { return err("bad JX params"); } let na = if xs == 3 { 2 } else { 1 };
+        let mut ds = Vec::with_capacity(na); for _ in 0..na { ds.push(unpack_coefs(d, &mut pos, k)?); } Some((xs, ds)) } else { None };
     let p = byte(d, &mut pos)? as u32; let (r, k) = (p & 15, p >> 4); if r == 0 || r > 12 { return err("bad adapt param"); }
     let a0 = if fl & 4 != 0 { ctx.adapt.ok_or_else(|| UpaError("no adapt state".into()))? } else { let m = get_uv(d, &mut pos)?; if m >= 1 << 40 { return err("bad adapt mean"); } m << 4 };
     let f = if fl & 2 != 0 { ctx.table.clone().ok_or_else(|| UpaError("no table to reuse".into()))? } else { read_table(d, &mut pos)? };
@@ -568,8 +574,10 @@ fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Re
         let states = &mut ctx.lms.as_mut().unwrap().1; let mut o = vec![0i64; n];
         for (i, &(kk, shh, mu)) in st.iter().enumerate().rev() { crate::lms::stage_st(&t, &mut o, kk, shh, mu, true, &mut states[i]); std::mem::swap(&mut t, &mut o); }
     } else { ctx.lms = None; }
-    let sig = if let Some((xs, xd)) = &jx { let rt = root.ok_or_else(|| UpaError("JX frame needs root".into()))?; let rr = rt[(*xs - 1) as usize]; if rr.len() != n { return err("root length"); }
-        restore_jx(&ctx.hist, &t, &co, sh, &ctx.rh[(*xs - 1) as usize], rr, xd) } else { let hs = sig_hist(ctx, sel, cc); restore_w(&hs, &t, &co, sh) };
+    let sig = if let Some((xs, xd)) = &jx { let rt = root.ok_or_else(|| UpaError("JX frame needs root".into()))?;
+        let ids: Vec<usize> = if *xs == 3 { vec![0, 1] } else { vec![(*xs - 1) as usize] }; if ids.iter().any(|&q| rt[q].len() != n) { return err("root length"); }
+        let xa: Vec<JxAux> = ids.iter().zip(xd).map(|(&q, dd)| (&ctx.rh[q][..], rt[q], &dd[..])).collect();
+        restore_jx(&ctx.hist, &t, &co, sh, &xa) } else { let hs = sig_hist(ctx, sel, cc); restore_w(&hs, &t, &co, sh) };
     let x = if sel > 0 { let rt = root.ok_or_else(|| UpaError("frame needs root".into()))?; let rr = rt[(sel - 1) as usize]; if rr.len() != n { return err("root length"); }
         (0..n).map(|i| sig[i].wrapping_add(cc.wrapping_mul(rr[i]) >> 14)).collect() } else { sig };
     ctx.push_hist(&x, root); Ok(x)
@@ -710,21 +718,6 @@ pub fn decode_float_frame_ctx_r(d: &[u8], n: usize, ctx: &mut Ctx, root: Option<
 
 /// JX cross taps (UPA_JX_TAPS, default 16; 0 disables).
 pub fn jx_taps() -> usize { static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *T.get_or_init(|| std::env::var("UPA_JX_TAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(16).min(32)) }
-#[inline] fn jx_pred(b: &[i64], idx: usize, co: &[i32], ab: &[i64], aidx: usize, d: &[i32]) -> i64 {
-    let mut s = 0i64; let m = co.len().min(idx); for j in 0..m { s = s.wrapping_add((co[j] as i64).wrapping_mul(b[idx - 1 - j])); }
-    let ma = d.len().min(aidx + 1); for j in 0..ma { s = s.wrapping_add((d[j] as i64).wrapping_mul(ab[aidx - j])); } s
-}
-/// Residual of the joint predictor: x[i] - ((sum co[j] x[i-1-j] + sum d[j] aux[i-j]) >> sh); h / ah = carried histories.
-pub fn residual_jx(h: &[i64], x: &[i64], co: &[i32], sh: u32, ah: &[i64], aux: &[i64], d: &[i32]) -> Vec<i64> {
-    let mut b = Vec::with_capacity(h.len() + x.len()); b.extend_from_slice(h); b.extend_from_slice(x);
-    let mut ab = Vec::with_capacity(ah.len() + aux.len()); ab.extend_from_slice(ah); ab.extend_from_slice(aux);
-    if let (Some(b32), Some(ab32)) = (to_i32(&b), to_i32(&ab)) { // SIMD path (bit-exact: i32 x i32 products, wrapping i64 sums)
-        let (cr, dr) = (rev(co), rev(d)); let (p, k, hl, al) = (co.len(), d.len(), h.len(), ah.len());
-        return (0..x.len()).map(|i| { let (idx, aidx) = (hl + i, al + i);
-            let s = if idx >= p && aidx + 1 >= k { jxk::dot(&b32[idx - p..idx], &cr).wrapping_add(jxk::dot(&ab32[aidx + 1 - k..=aidx], &dr)) } else { jx_pred(&b, idx, co, &ab, aidx, d) };
-            x[i].wrapping_sub(s >> sh) }).collect(); }
-    (0..x.len()).map(|i| x[i].wrapping_sub(jx_pred(&b, h.len() + i, co, &ab, ah.len() + i, d) >> sh)).collect()
-}
 fn to_i32(v: &[i64]) -> Option<Vec<i32>> { v.iter().map(|&x| i32::try_from(x).ok()).collect() }
 fn rev(c: &[i32]) -> Vec<i32> { c.iter().rev().copied().collect() }
 /// JX dot kernels: wrapping i64 sum of i32 x i32 products (AVX2 / NEON / WASM SIMD128, scalar fallback; UPA_NO_AVX2 / UPA_NO_NEON force scalar).
@@ -754,38 +747,6 @@ pub mod jxk {
         #[allow(unreachable_code)] scalar(a, c)
     }
 }
-pub fn restore_jx(h: &[i64], res: &[i64], co: &[i32], sh: u32, ah: &[i64], aux: &[i64], d: &[i32]) -> Vec<i64> {
-    let mut b = Vec::with_capacity(h.len() + res.len()); b.extend_from_slice(h);
-    let mut ab = Vec::with_capacity(ah.len() + aux.len()); ab.extend_from_slice(ah); ab.extend_from_slice(aux);
-    let (hl, al, p, k) = (h.len(), ah.len(), co.len(), d.len()); let mut i0 = 0;
-    if let (Some(mut b32), Some(ab32)) = (to_i32(&b), to_i32(&ab)) { let (cr, dr) = (rev(co), rev(d)); // SIMD while every value fits i32
-        while i0 < res.len() { let (idx, aidx) = (hl + i0, al + i0);
-            let s = if idx >= p && aidx + 1 >= k { jxk::dot(&b32[idx - p..idx], &cr).wrapping_add(jxk::dot(&ab32[aidx + 1 - k..=aidx], &dr)) } else { jx_pred(&b, idx, co, &ab, aidx, d) };
-            let v = res[i0].wrapping_add(s >> sh); b.push(v); i0 += 1; match i32::try_from(v) { Ok(w) => b32.push(w), Err(_) => break } } }
-    for i in i0..res.len() { let p = jx_pred(&b, hl + i, co, &ab, al + i, d) >> sh; b.push(res[i].wrapping_add(p)); }
-    b.split_off(hl)
-}
-/// Least-squares joint solve (normal equations + Cholesky, tiny ridge) of own lags 1..p and aux lags 0..k-1; Q(sh) integer coefs.
-fn solve_joint(h: &[i64], x: &[i64], ah: &[i64], aux: &[i64], p: usize, k: usize) -> Option<(Vec<i32>, Vec<i32>, u32)> {
-    let n = x.len(); if n < 4 * (p + k) { return None; }
-    let d = p + k; let mut g = vec![0f64; d * d]; let mut hv = vec![0f64; d]; let mut f = vec![0f64; d];
-    let mut b: Vec<f64> = h.iter().chain(x.iter()).map(|&v| v as f64).collect(); let hl = h.len();
-    let ab: Vec<f64> = ah.iter().chain(aux.iter()).map(|&v| v as f64).collect(); let al = ah.len();
-    let start = (p.saturating_sub(hl)).max((k - 1).saturating_sub(al));
-    for i in start..n { let idx = hl + i; let aidx = al + i;
-        for j in 0..p { f[j] = b[idx - 1 - j]; } for j in 0..k { f[p + j] = ab[aidx - j]; }
-        let y = b[idx];
-        for a in 0..d { let fa = f[a]; if fa == 0.0 { continue; } hv[a] += fa * y; let row = &mut g[a * d..a * d + d]; for c in 0..=a { row[c] += fa * f[c]; } } }
-    for a in 0..d { for c in 0..a { g[c * d + a] = g[a * d + c]; } }
-    let tr: f64 = (0..d).map(|a| g[a * d + a]).sum::<f64>() / d as f64; if tr <= 0.0 { return None; }
-    for a in 0..d { g[a * d + a] += tr * 1e-9 + 1e-9; }
-    b.clear();
-    let w = cholesky_solve(&mut g, &hv, d)?;
-    let m = w.iter().fold(0f64, |a, &v| a.max(v.abs())); if !m.is_finite() || m == 0.0 { return None; }
-    let sh = ((16384.0 / m).log2().floor() as i32).clamp(0, 24) as u32; let q = (1u64 << sh) as f64;
-    let co: Vec<i32> = w[..p].iter().map(|&v| (v * q).round() as i32).collect(); let dd: Vec<i32> = w[p..].iter().map(|&v| (v * q).round() as i32).collect();
-    Some((co, dd, sh))
-}
 
 /// v2.3.1 R4: material gate for JX (the container clears it for 24-bit int and mono input, where R3 showed no gain) and the
 /// stereo pairings tried under JX (bit m = mode m; UPA_JX_PAIRS overrides). Encoder-only; the decoder ignores both.
@@ -793,3 +754,57 @@ pub static JX_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 pub static JX_PAIRS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xF);
 pub fn jx_k() -> usize { if JX_ON.load(std::sync::atomic::Ordering::Relaxed) { jx_taps() } else { 0 } }
 pub fn jx_pairs() -> u8 { match std::env::var("UPA_JX_PAIRS").ok().and_then(|v| v.parse().ok()) { Some(m) => m, None => JX_PAIRS.load(std::sync::atomic::Ordering::Relaxed) } }
+
+/// JX aux input: (carried tail, current frame, cross coefficients d[0..K], lag 0 = current sample).
+pub type JxAux<'a> = (&'a [i64], &'a [i64], &'a [i32]);
+#[inline] fn jx_pred(b: &[i64], idx: usize, co: &[i32], abs: &[(Vec<i64>, usize, &[i32])], i: usize) -> i64 {
+    let mut s = 0i64; let m = co.len().min(idx); for j in 0..m { s = s.wrapping_add((co[j] as i64).wrapping_mul(b[idx - 1 - j])); }
+    for (ab, al, d) in abs { let aidx = al + i; let ma = d.len().min(aidx + 1); for j in 0..ma { s = s.wrapping_add((d[j] as i64).wrapping_mul(ab[aidx - j])); } } s
+}
+struct JxPlan<'a> { abs: Vec<(Vec<i64>, usize, &'a [i32])>, simd: Option<(Vec<Vec<i32>>, Vec<i32>, Vec<Vec<i32>>)> }
+fn jx_plan<'a>(b: &[i64], co: &[i32], xs: &[JxAux<'a>]) -> JxPlan<'a> {
+    let abs: Vec<(Vec<i64>, usize, &[i32])> = xs.iter().map(|(ah, a, d)| { let mut v = Vec::with_capacity(ah.len() + a.len()); v.extend_from_slice(ah); v.extend_from_slice(a); (v, ah.len(), *d) }).collect();
+    let simd = if to_i32(b).is_some() { let a32: Option<Vec<Vec<i32>>> = abs.iter().map(|(v, _, _)| to_i32(v)).collect(); a32.map(|a| (a, rev(co), abs.iter().map(|(_, _, d)| rev(d)).collect())) } else { None };
+    JxPlan { abs, simd }
+}
+#[inline] fn jx_sum(pl: &JxPlan, b: &[i64], b32: &[i32], idx: usize, co: &[i32], i: usize) -> i64 {
+    if let Some((a32, cr, drs)) = &pl.simd { let p = co.len();
+        if idx >= p && pl.abs.iter().all(|(_, al, d)| al + i + 1 >= d.len()) {
+            let mut s = jxk::dot(&b32[idx - p..idx], cr);
+            for (q, (_, al, d)) in pl.abs.iter().enumerate() { let aidx = al + i; s = s.wrapping_add(jxk::dot(&a32[q][aidx + 1 - d.len()..=aidx], &drs[q])); } return s; } }
+    jx_pred(b, idx, co, &pl.abs, i)
+}
+/// Residual of the joint predictor: x[i] - ((sum co[j] x[i-1-j] + sum_aux sum d[j] aux[i-j]) >> sh); h = carried own history.
+pub fn residual_jx(h: &[i64], x: &[i64], co: &[i32], sh: u32, xs: &[JxAux]) -> Vec<i64> {
+    let mut b = Vec::with_capacity(h.len() + x.len()); b.extend_from_slice(h); b.extend_from_slice(x);
+    let pl = jx_plan(&b, co, xs); let b32 = if pl.simd.is_some() { to_i32(&b).unwrap() } else { vec![] }; let hl = h.len();
+    (0..x.len()).map(|i| x[i].wrapping_sub(jx_sum(&pl, &b, &b32, hl + i, co, i) >> sh)).collect()
+}
+pub fn restore_jx(h: &[i64], res: &[i64], co: &[i32], sh: u32, xs: &[JxAux]) -> Vec<i64> {
+    let mut b = Vec::with_capacity(h.len() + res.len()); b.extend_from_slice(h); let hl = h.len();
+    let mut pl = jx_plan(&b, co, xs); let mut b32 = if pl.simd.is_some() { to_i32(&b).unwrap() } else { vec![] };
+    for i in 0..res.len() { let v = res[i].wrapping_add(jx_sum(&pl, &b, &b32, hl + i, co, i) >> sh); b.push(v);
+        if pl.simd.is_some() { match i32::try_from(v) { Ok(w) => b32.push(w), Err(_) => pl.simd = None } } }
+    b.split_off(hl)
+}
+/// Least-squares joint solve (normal equations + Cholesky, tiny ridge) of own lags 1..p and, per aux, lags 0..k-1; Q(sh) integer coefs.
+fn solve_joint(h: &[i64], x: &[i64], aux: &[(&[i64], &[i64])], p: usize, k: usize) -> Option<(Vec<i32>, Vec<Vec<i32>>, u32)> {
+    let n = x.len(); let na = aux.len(); let d = p + k * na; if n < 4 * d { return None; }
+    let mut g = vec![0f64; d * d]; let mut hv = vec![0f64; d]; let mut f = vec![0f64; d];
+    let b: Vec<f64> = h.iter().chain(x.iter()).map(|&v| v as f64).collect(); let hl = h.len();
+    let abs: Vec<(Vec<f64>, usize)> = aux.iter().map(|(ah, a)| (ah.iter().chain(a.iter()).map(|&v| v as f64).collect(), ah.len())).collect();
+    let start = abs.iter().fold(p.saturating_sub(hl), |m, (_, al)| m.max((k - 1).saturating_sub(*al)));
+    for i in start..n { let idx = hl + i;
+        for j in 0..p { f[j] = b[idx - 1 - j]; } for (q, (ab, al)) in abs.iter().enumerate() { let aidx = al + i; for j in 0..k { f[p + q * k + j] = ab[aidx - j]; } }
+        let y = b[idx];
+        for a in 0..d { let fa = f[a]; if fa == 0.0 { continue; } hv[a] += fa * y; let row = &mut g[a * d..a * d + d]; for c in 0..=a { row[c] += fa * f[c]; } } }
+    for a in 0..d { for c in 0..a { g[c * d + a] = g[a * d + c]; } }
+    let tr: f64 = (0..d).map(|a| g[a * d + a]).sum::<f64>() / d as f64; if tr <= 0.0 { return None; }
+    for a in 0..d { g[a * d + a] += tr * 1e-9 + 1e-9; }
+    let w = cholesky_solve(&mut g, &hv, d)?;
+    let m = w.iter().fold(0f64, |a, &v| a.max(v.abs())); if !m.is_finite() || m == 0.0 { return None; }
+    let sh = ((16384.0 / m).log2().floor() as i32).clamp(0, 24) as u32; let q = (1u64 << sh) as f64;
+    let co: Vec<i32> = w[..p].iter().map(|&v| (v * q).round() as i32).collect();
+    let ds: Vec<Vec<i32>> = (0..na).map(|a| w[p + a * k..p + (a + 1) * k].iter().map(|&v| (v * q).round() as i32).collect()).collect();
+    Some((co, ds, sh))
+}
