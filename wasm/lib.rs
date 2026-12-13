@@ -46,8 +46,8 @@ fn esc(x: &str) -> String { x.replace('\\', "\\\\").replace('"', "\\\"") }
             for (b, x) in h.branches.iter().enumerate() { if x.kind == BR_CHANNEL { l2 += tot[b]; } if x.kind == BR_SPATIAL { l3 += tot[b]; }
                 br.push(format!("{{\"name\":\"{}\",\"level\":{},\"kind\":{},\"channel\":{},\"bytes\":{}}}", esc(&x.name), x.level, x.kind, if x.channel == NONE16 { -1 } else { x.channel as i32 }, tot[b])); }
             format!("{{\"magic\":\"UPA1\",\"format_version\":1,\"lib_version\":\"{}\",\"profile\":{},\"sample_rate\":{},\"float\":{},\"bits\":{},\"channels\":{},\"total_samples\":{},\"duration_s\":{:.6},\"frame_size\":{},\"frames_per_seg\":{},\"nseg\":{},\"root_mode\":\"{}\",\"root_a\":{},\"root_b\":{},\"root_pred\":{},\"file_bytes\":{},\"header_index_bytes\":{},\"pcm_bytes\":{},\"ratio_pct\":{:.4},\"root_bytes\":{},\"branch_bytes\":{},\"spatial_bytes\":{},\"has_spatial\":{},\"branches\":[{}]}}",
-                VERSION, h.profile, h.sample_rate, flt, if flt { 32 } else { 24 }, h.channels, h.total_samples, h.total_samples as f64 / h.sample_rate as f64,
-                h.frame_size, h.frames_per_seg, h.nseg, if h.root_mode == ROOT_PAIR { "pair" } else { "downmix" },
+                VERSION, h.profile, h.sample_rate, flt, h.source_bits(), h.channels, h.total_samples, h.total_samples as f64 / h.sample_rate as f64,
+                h.frame_size, h.frames_per_seg, h.nseg, if h.root_mode == ROOT_PAIR { "pair" } else if h.root_mode == underpressure::ROOT_MONO { "mono" } else { "downmix" },
                 if h.root_mode == ROOT_PAIR { h.root_a as i32 } else { -1 }, if h.root_mode == ROOT_PAIR { h.root_b as i32 } else { -1 }, h.root_pred,
                 u.file_len, s.hdr_bytes, pcm, 100.0 * u.file_len as f64 / pcm as f64, root, l2, l3, h.spatial_len > 0, br.join(",")) };
         set_text(&mut s, t) })

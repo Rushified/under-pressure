@@ -213,7 +213,7 @@ static int ParseHeader(upa_header_t *h, const uint8_t *buf, size_t len)
      || !h->frames_per_seg || h->frames_per_seg > (1u << 16)
      || !h->channels || h->channels > UPA_MAX_CHANNELS
      || !h->nb_branches || h->nb_branches > UPA_MAX_BRANCHES
-     || (h->format != UPA_FORMAT_INT24 && h->format != UPA_FORMAT_FLOAT32)
+     || (h->format != UPA_FORMAT_INT24 && h->format != UPA_FORMAT_FLOAT32 && h->format != 3 /* v1.2 16-bit, delivered as 24-bit */)
      || h->total > (UINT64_C(1) << 40))
         return VLC_EGENERIC;
 

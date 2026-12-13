@@ -145,7 +145,7 @@ impl<S: RangeSource> UpaStream<S> {
         let mut bytes = vec![0u64; h.branches.len()];
         for (_, e) in &self.index { for (b, (l, _)) in e.iter().enumerate() { bytes[b] += *l as u64; } }
         Info {
-            sample_rate: h.sample_rate, channels: h.channels, float: h.format == FMT_F32, bits_per_sample: if h.format == FMT_F32 { 32 } else { 24 },
+            sample_rate: h.sample_rate, channels: h.channels, float: h.format == FMT_F32, bits_per_sample: h.source_bits(),
             total_samples: h.total_samples, segments: h.nseg, segment_samples: h.seg_samples() as u32, frame_size: h.frame_size,
             file_size: self.src.size(), header_index_bytes: self.header_len + h.index_len() as u64, spatial: h.spatial_len > 0,
             root_pair: if h.root_mode == ROOT_PAIR { Some((h.root_a, h.root_b)) } else { None },
@@ -176,6 +176,7 @@ impl<S: RangeSource> UpaStream<S> {
     fn branch_of_channel(&self, c: u16) -> Option<usize> {
         let h = &self.hdr;
         if h.root_mode == ROOT_PAIR && (c == h.root_a || c == h.root_b) { return Some(0); }
+        if h.root_mode == underpressure::ROOT_MONO { return if c == 0 { Some(0) } else { None }; }
         h.branches.iter().position(|b| b.kind == BR_CHANNEL && b.channel == c)
     }
     fn needed(&self, sel: &[Sel]) -> Vec<bool> {

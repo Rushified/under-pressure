@@ -195,7 +195,7 @@ static int upa_parse_header(AVFormatContext *s, uint8_t **raw)
             !u->frames_per_seg || u->frames_per_seg > (1 << 16) ||
             !u->channels || u->channels > UPA_MAX_CHANNELS ||
             !nb || nb > UPA_MAX_BRANCHES ||
-            (u->format != UPA_FMT_INT24 && u->format != UPA_FMT_FLOAT32) ||
+            (u->format != UPA_FMT_INT24 && u->format != UPA_FMT_FLOAT32 && u->format != 3 /* v1.2 16-bit, delivered as 24-bit */) ||
             u->total_samples > (1ULL << 40))
             return AVERROR_INVALIDDATA;
         u->seg_samples = (uint64_t)u->frame_size * u->frames_per_seg;
@@ -302,7 +302,7 @@ static int sel_channel_ok(UPAContext *u, int c)
         return 1;
     if (c >= u->channels)
         return 0;
-    if (u->root_mode == 1 && (c == u->root_a || c == u->root_b))
+    if ((u->root_mode == 1 || u->root_mode == 2 /* v1.2 mono root */) && (c == u->root_a || c == u->root_b))
         return 1;
     for (i = 1; i < u->nb_branches; i++)
         if (u->branches[i].kind == UPA_BR_CHANNEL && u->branches[i].channel == c)
@@ -385,7 +385,7 @@ static int upa_build_selection(AVFormatContext *s)
         for (c = 0; c < u->nb_sel; c++) {
             uint32_t i;
             if (u->sel[c] < 0) { u->need[0] = 1; continue; }
-            if (u->root_mode == 1 && (u->sel[c] == u->root_a || u->sel[c] == u->root_b)) {
+            if ((u->root_mode == 1 || u->root_mode == 2 /* v1.2 mono root */) && (u->sel[c] == u->root_a || u->sel[c] == u->root_b)) {
                 u->need[0] = 1; continue;
             }
             for (i = 1; i < u->nb_branches; i++)
