@@ -25,11 +25,16 @@
 #include "../upa_clap_ext.h"
 
 /* ---- heap allocation counter for the audio thread ---- */
-extern void *__libc_malloc(size_t); extern void *__libc_calloc(size_t, size_t); extern void *__libc_realloc(void *, size_t);
 static _Thread_local int g_rt; static unsigned long g_rt_allocs;
+#ifndef __APPLE__
+extern void *__libc_malloc(size_t); extern void *__libc_calloc(size_t, size_t); extern void *__libc_realloc(void *, size_t);
 void *malloc(size_t n) { if (g_rt) g_rt_allocs++; return __libc_malloc(n); }
 void *calloc(size_t a, size_t b) { if (g_rt) g_rt_allocs++; return __libc_calloc(a, b); }
 void *realloc(void *p, size_t n) { if (g_rt) g_rt_allocs++; return __libc_realloc(p, n); }
+#else
+/* macOS (two-level namespace) has no glibc-style malloc interposition: the allocation counter stays 0 there, so the
+   'audio-thread heap allocs' check is only meaningful on Linux (CI: Linux CLAP job). */
+#endif
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 #ifdef __APPLE__
