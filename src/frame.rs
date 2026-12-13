@@ -86,7 +86,7 @@ pub static PRUNE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// v1.1 delayed cross-root FIR for Level 2 branches (frame mode 5); UPA_NO_XFIR=1 disables it in the encoder.
 /// v1.1 cascaded sign-sign LMS stage after LPC (frame mode 6); UPA_NO_LMS=1 disables it in the encoder.
 pub static LMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub static XFIR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static XFIR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// v: 0 = v1 body (varint coefs, static rANS), 1 = v1.1 packed coefs + static rANS, 2 = v1.1 packed coefs + adaptive-scale rANS.
 pub fn write_pred(p: &Pred, out: &mut Vec<u8>, bw: &mut BitWriter, v: u8) {
     out.push(p.sel); if p.sel > 0 { put_uv(out, zz(p.cc)); }
@@ -103,7 +103,7 @@ pub fn encode_body_v(x: &[i64], root: Option<[&[i64]; 2]>, window: &[f64], max_o
 
 pub fn decode_body<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64]; 2]>) -> Result<(Vec<i64>, BitReader<'a>)> { decode_body_v(d, pos, n, root, 0) }
 pub fn decode_body_v<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64]; 2]>, v: u8) -> Result<(Vec<i64>, BitReader<'a>)> { decode_body_x(d, pos, n, root, v, 0) }
-fn decode_body_x<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64]; 2]>, v: u8, lms: u8) -> Result<(Vec<i64>, BitReader<'a>)> {
+fn decode_body_x<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64]; 2]>, v: u8, lms: u16) -> Result<(Vec<i64>, BitReader<'a>)> {
     let sel = byte(d, pos)?; if sel > 2 { return err("bad root selector"); }
     let c = if sel > 0 { unzz(get_uv(d, pos)?) } else { 0 };
     let order = byte(d, pos)? as usize; if order > 32 { return err("bad order"); }
@@ -118,7 +118,7 @@ fn decode_body_x<'a>(d: &'a [u8], pos: &mut usize, n: usize, root: Option<[&[i64
         let mut us = Vec::with_capacity(n); adapt_restore(&syms, r, k, a0, &mut br, &mut us)?; res.extend(us.into_iter().map(unzz)); }
     else { decode_symbols(d, pos, n, &mut syms)?; br = BitReader::new(&d[*pos..]);
         for &s in &syms { let s = s as usize; let ex = br.get(nbits_of(s))?; res.push(unzz(join(s, ex))); } }
-    if lms > 0 { res = lms_undo(&res, lms)?; }
+    if lms > 0xff { res = crate::lms::undo(res, (lms & 0xff) as u8)?; } else if lms > 0 { res = lms_undo(&res, lms as u8)?; }
     let mut x = Vec::with_capacity(n); restore(&res, &co, sh, &mut x);
     if sel > 0 {
         let rt = root.ok_or_else(|| UpaError("frame needs root".into()))?; let r = rt[(sel - 1) as usize];
@@ -152,7 +152,8 @@ pub fn decode_int_frame(d: &[u8], n: usize, root: Option<[&[i64]; 2]>) -> Result
         Some(1) => { if d.len() != 1 + 4 * n { return err("verbatim len"); } Ok((0..n).map(|i| i32::from_le_bytes(d[1 + 4 * i..5 + 4 * i].try_into().unwrap()) as i64).collect()) }
         Some(m @ 2..=4) => { let mut pos = 1; Ok(decode_body_v(d, &mut pos, n, root, *m - 2)?.0) }
         Some(5) => decode_xfir(d, n, root),
-        Some(6) => { let mut pos = 1; let p = byte(d, &mut pos)?; if p == 0 || p as usize > LMS_PRESETS.len() { return err("bad lms preset"); } Ok(decode_body_x(d, &mut pos, n, root, 2, p)?.0) }
+        Some(6) => { let mut pos = 1; let p = byte(d, &mut pos)?; if p == 0 || p as usize > LMS_PRESETS.len() { return err("bad lms preset"); } Ok(decode_body_x(d, &mut pos, n, root, 2, p as u16)?.0) }
+        Some(7) => { let mut pos = 1; let p = byte(d, &mut pos)?; if p == 0 || p as usize > crate::lms::PRESETS7.len() { return err("bad lms7 preset"); } Ok(decode_body_x(d, &mut pos, n, root, 2, 0x100 | p as u16)?.0) }
         _ => err("bad int frame mode"),
     }
 }
@@ -374,14 +375,20 @@ fn encode_lms(pr: &Pred) -> Option<(Vec<u8>, Vec<u64>)> {
     let e1: Vec<i64> = pr.us.iter().map(|&u| unzz(u)).collect();
     let base: u64 = pr.us.iter().map(|&u| (64 - u.leading_zeros()) as u64).sum();
     let mut best: Option<(u64, u8, Vec<i64>)> = None;
-    let long_ok = e1.len() >= 4096;
-    for p in 1..=LMS_PRESETS.len() as u8 {
-        if !long_ok && LMS_PRESETS[p as usize - 1][0].0 > 32 { continue; }
-        let e2 = lms_apply(&e1, p); let c = cost_est(&e2) + 8;
-        if c < base && best.as_ref().map_or(true, |b| c < b.0) { best = Some((c, p, e2)); }
+    let long_ok = e1.len() >= 4096; let n = e1.len();
+    // v1.1 second pass: presets sharing a first stage reuse its output (the 256-tap stage runs once, not twice)
+    let mut memo: Vec<((usize, u32, i16), Vec<i64>)> = Vec::new();
+    for p in 1..=crate::lms::PRESETS7.len() as u8 {
+        let st = crate::lms::PRESETS7[p as usize - 1];
+        if !long_ok && st[0].0 > 32 { continue; }
+        let first = match memo.iter().position(|m| m.0 == st[0]) { Some(i) => i, None => { let mut o = vec![0i64; n]; crate::lms::stage(&e1, &mut o, st[0].0, st[0].1, st[0].2, false); memo.push((st[0], o)); memo.len() - 1 } };
+        let mut t = memo[first].1.clone(); let mut o = vec![0i64; n];
+        for &(k, sh, mu) in &st[1..] { crate::lms::stage(&t, &mut o, k, sh, mu, false); std::mem::swap(&mut t, &mut o); }
+        let c = cost_est(&t) + 8;
+        if c < base && best.as_ref().map_or(true, |b| c < b.0) { best = Some((c, p, t)); }
     }
     let (_, p, e2) = best?;
     let q = Pred { sel: pr.sel, cc: pr.cc, co: pr.co.clone(), sh: pr.sh, us: e2.iter().map(|&v| zz(v)).collect() };
-    let mut o = vec![6u8, p]; let mut bw = BitWriter::new(); write_pred(&q, &mut o, &mut bw, 2); o.extend(bw.finish());
+    let mut o = vec![7u8, p]; let mut bw = BitWriter::new(); write_pred(&q, &mut o, &mut bw, 2); o.extend(bw.finish());
     Some((o, q.us))
 }

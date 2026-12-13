@@ -104,3 +104,17 @@ Apache License 2.0 (see `LICENSE`). The studio excerpt is from Kimiko Ishizaka's
 - **Faster encoder:** LPC candidates ranked on a 1/8 subsample with exact cost on the top 4 (UPA_EXHAUSTIVE=1 restores the full search), plus a coordinate-descent adaptive-rANS parameter search.
 - **Hardened decoder:** header size limits checked before allocation, 6,000-input malformed-file fuzz test (tests/edge_fuzz.rs), and edge-case suite (silence, impulses, clipped, ultrasonic, 5 ms frames).
 - v1.1 decoders still read v1.0 (profile 0x01) files. Encoder switches: UPA_NO_LMS=1, UPA_NO_XFIR=1.
+
+### v1.1 second pass (speed): frame mode 7 SIMD LMS
+
+Frame mode 7 replaces mode 6 in the encoder: the same cascaded sign-sign LMS, redefined on saturated i16 history and wrapping i16 weights with a wrapping i32 dot product, so SSE2, AVX2 (runtime-detected), WASM SIMD128 and scalar builds are bit-identical (`tests/lms_simd.rs`). Presets sharing a first stage reuse its output during the encoder search, and two longer cascades were added (512+32+4 and 1024+256+16). Cross-root FIR (mode 5) is now opt-in (`UPA_XFIR=1`); modes 5 and 6 still decode.
+
+| 11-ch 24/96 master (8 threads) | 6bfde2b | this pass |
+|---|---|---|
+| `--level max` size | 162,455,381 B (26.92%) | **162,110,408 B (26.86%)** |
+| `--level max` encode / decode | 51.6 s / 15.9 s | **28.3 s / 6.2 s** |
+| default 20 ms size | 178,393,829 B (29.56%) | 178,452,660 B (29.57%) |
+| default encode / decode | 26.6 s / 3.1 s | **17.6 s / 3.0 s** |
+| WASM L1+L2 decode, 9.5 s clip, max | 4,869 ms (2.0x RT) | **1,804 ms (5.3x RT)** |
+
+The wasm module is built with `+simd128` (`wasm/.cargo/config.toml`). Without SIMD the 1024-tap preset decodes slower than real time (7.9 s for the 9.5 s clip).

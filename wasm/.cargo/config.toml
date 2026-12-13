@@ -1,0 +1,3 @@
+# WASM SIMD128 (Chrome 91+, Firefox 89+, Safari 16.4+, Tesla Chromium): enables the i16x8 dot-product LMS kernel.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
