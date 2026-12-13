@@ -1,0 +1,62 @@
+{
+  "format": "UPA1 / codec profile 0x02",
+  "encoder": "libunderpressure 1.2.1 --level default",
+  "hash": "sha256 of 'upa decode --raw' output (interleaved LE PCM)",
+  "vectors": [
+    {
+      "file": "vectors/mono_1ch_16in24_44k1.upa",
+      "description": "Mono, 16-bit content in 24-bit, 44.1 kHz (downmix root + 1 Level 2 branch)",
+      "channels": 1,
+      "sample_rate": 44100,
+      "format": "int24",
+      "samples_per_channel": 11025,
+      "upa_bytes": 22808,
+      "upa_sha256": "4a165f0c57bfb9eff0d5defa01d6e7d98d427312bc077c6e54c5a583aa9e8063",
+      "pcm_sha256": "6d0ea7e65fa44f8b1a0d1d370891aea68759a4f8d615be8b8b5b2276d8fc41b5"
+    },
+    {
+      "file": "vectors/stereo_2ch_24_48k.upa",
+      "description": "Stereo 24/48, default auto root = pair:0,1 (root only, no Level 2)",
+      "channels": 2,
+      "sample_rate": 48000,
+      "format": "int24",
+      "samples_per_channel": 12000,
+      "upa_bytes": 44903,
+      "upa_sha256": "48574ae3334346142de15a4e8506017118465e1909dd16a7d14bb030c053d405",
+      "pcm_sha256": "a335d892139cf2243555cfb7c74835e42f3538c6f17c028313ac03b724b20488"
+    },
+    {
+      "file": "vectors/surround_6ch_24_48k.upa",
+      "description": "5.1 surround 24/48 (downmix root + 6 Level 2 branches)",
+      "channels": 6,
+      "sample_rate": 48000,
+      "format": "int24",
+      "samples_per_channel": 12000,
+      "upa_bytes": 181562,
+      "upa_sha256": "49f2021eeef0e9caa76eabed5c0ee114df6b6e7f70cebfa9c5938fc0e4b42e9e",
+      "pcm_sha256": "37daff461cd631fd2c9ed483eb50d9c9289f8f54eda6575dfd2f511d4871edda"
+    },
+    {
+      "file": "vectors/hires_8ch_24_96k.upa",
+      "description": "8-channel 24/96",
+      "channels": 8,
+      "sample_rate": 96000,
+      "format": "int24",
+      "samples_per_channel": 24000,
+      "upa_bytes": 445177,
+      "upa_sha256": "26102a4e2dcde626baea515cfde4869c2411e6064a056bda6e5cdd8ebc142bae",
+      "pcm_sha256": "cbee75d98f4a1cd89b3e6b54f81bc0fa34ddf420835ae81b4f643b7c48701b97"
+    },
+    {
+      "file": "vectors/float_4ch_f32_48k.upa",
+      "description": "4-channel 32-bit float / 48 kHz (incl. a -0.0 sample)",
+      "channels": 4,
+      "sample_rate": 48000,
+      "format": "float32",
+      "samples_per_channel": 12000,
+      "upa_bytes": 167058,
+      "upa_sha256": "b024f6ca2b948c79006b384cfd43ba6cd1f9700f78e2cf82183c67090461c2ea",
+      "pcm_sha256": "4212feaa6e72ea8f2f249003a1504038ceaa6274af71668efaf30396efc00d83"
+    }
+  ]
+}

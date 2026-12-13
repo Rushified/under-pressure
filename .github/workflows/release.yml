@@ -1,0 +1,105 @@
+# Builds prebuilt upa CLI binaries + the CLAP plugin and attaches them to a GitHub Release.
+# Trigger: push a tag v* (e.g. v1.2.1), or run manually (workflow_dispatch) with an existing tag name.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v1.2.1)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  cli:
+    name: upa CLI · ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: tar.gz }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: tar.gz }
+          - { os: macos-latest, target: x86_64-apple-darwin, ext: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Conformance vectors (native targets only)
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: bash conformance/verify.sh "target/${{ matrix.target }}/release/upa"
+      - name: Package
+        shell: bash
+        run: |
+          name="upa-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          bin="target/${{ matrix.target }}/release/upa"; [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp "$bin" README.md LICENSE SPEC.md include/underpressure.h "dist/$name/"
+          cd dist
+          if [ "${{ matrix.ext }}" = zip ]; then 7z a -tzip "$name.zip" "$name" > /dev/null; else tar czf "$name.tar.gz" "$name"; fi
+          rm -rf "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+
+  clap:
+    name: CLAP plugin · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CLAP plugin + host harness
+        run: make -C integrations/daw-plugins CFLAGS="-O2"
+      - name: CLAP host harness
+        run: make -C integrations/daw-plugins test CFLAGS="-O2"
+      - name: Package
+        shell: bash
+        run: |
+          plat=$([ "$RUNNER_OS" = macOS ] && echo macos-aarch64 || echo linux-x86_64)
+          name="UnderPressurePlayer-${TAG}-$plat.clap"
+          mkdir -p dist && cd integrations/daw-plugins/build
+          tar czf "$GITHUB_WORKSPACE/dist/$name.tar.gz" UnderPressurePlayer.clap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clap-${{ matrix.os }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [cli, clap]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS.txt
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Under Pressure ${{ env.TAG }}
+          generate_release_notes: true
+          files: dist/*

@@ -42,6 +42,8 @@ jobs:
         run: cargo build --release --locked
       - name: cargo test --release
         run: cargo test --release --locked
+      - name: Conformance vectors (conformance/verify.sh)
+        run: bash conformance/verify.sh target/release/upa
       - name: C ABI test (ctest/test.c)
         run: |
           gcc -std=c11 -O2 -Wall -Wextra -Iinclude ctest/test.c target/release/libunderpressure.a \
