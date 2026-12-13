@@ -8,13 +8,25 @@ unsafe fn cs<'a>(p: *const c_char) -> Option<&'a str> { if p.is_null() { None } 
 /// file = Some(path) for upa_open(); None for upa_open_io() readers (decoded through their callback I/O).
 pub struct UpaReader { file: Option<String>, inner: UpaFile, scratch: Vec<u8> }
 
-#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"0.1.1\0".as_ptr() as *const c_char }
+#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"1.1.0\0".as_ptr() as *const c_char }
 #[no_mangle] pub extern "C" fn upa_last_error() -> *const c_char { LAST.with(|l| l.borrow().as_ptr()) }
 /// root_a/root_b < 0 selects the stereo downmix root; otherwise the pair of master channels is the root.
 #[no_mangle] pub unsafe extern "C" fn upa_encode_file(in_wav: *const c_char, out_upa: *const c_char, spatial_json: *const c_char, frame_ms: f64, root_a: i32, root_b: i32) -> i32 {
     let r = std::panic::catch_unwind(|| {
         let (i, o) = match (cs(in_wav), cs(out_upa)) { (Some(i), Some(o)) => (i, o), _ => return Err("null path".to_string()) };
         let mut opt = EncodeOptions::default(); if frame_ms > 0.0 { opt.frame_ms = frame_ms; }
+        opt.spatial_json = cs(spatial_json).map(|s| s.to_string());
+        if root_a >= 0 && root_b >= 0 { opt.root = RootMode::Pair(root_a as u16, root_b as u16); }
+        encode_file(i, o, &opt).map(|_| ()).map_err(|e| e.0)
+    });
+    match r { Ok(Ok(())) => 0, Ok(Err(e)) => { set_err(&e); -1 } Err(_) => { set_err("panic"); -2 } }
+}
+/// level: 0 = fast (LMS presets 1-5), 1 = default (1-6), 2 = max (1-8 + long frames). UPA_ST_PRESETS still overrides.
+#[no_mangle] pub unsafe extern "C" fn upa_encode_file_level(in_wav: *const c_char, out_upa: *const c_char, spatial_json: *const c_char, level: i32, root_a: i32, root_b: i32) -> i32 {
+    let lv = match level { 0 => Level::Fast, 1 => Level::Default, 2 => Level::Max, _ => { set_err("level must be 0 (fast), 1 (default) or 2 (max)"); return -1; } };
+    let r = std::panic::catch_unwind(|| {
+        let (i, o) = match (cs(in_wav), cs(out_upa)) { (Some(i), Some(o)) => (i, o), _ => return Err("null path".to_string()) };
+        let mut opt = EncodeOptions::with_level(lv);
         opt.spatial_json = cs(spatial_json).map(|s| s.to_string());
         if root_a >= 0 && root_b >= 0 { opt.root = RootMode::Pair(root_a as u16, root_b as u16); }
         encode_file(i, o, &opt).map(|_| ()).map_err(|e| e.0)

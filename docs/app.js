@@ -14,12 +14,19 @@ const S = { X: null, track: null, info: null, mode: 1, rig: 'cabin', loop: true,
   ctx: null, src: null, graph: null, playing: false, t0: 0, offset: 0, buf: null, busy: false, file: null, fileName: '' };
 
 /* ---------- WebAssembly ---------- */
+// Tiny WebAssembly SIMD (simd128) probe: a 1-function module using v128 ops validates only where SIMD is supported.
+const WASM_SIMD = (() => { try { return typeof WebAssembly === 'object' && WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11])); } catch (e) { return false; } })();
+async function instantiateUrl(url) {
+  try { return (await WebAssembly.instantiateStreaming(fetch(url), {})).instance; }
+  catch (e) { const r = await fetch(url); if (!r.ok) throw new Error(url + ': HTTP ' + r.status); return (await WebAssembly.instantiate(await r.arrayBuffer(), {})).instance; }
+}
 async function loadWasm() {
-  const t0 = performance.now(); let inst;
-  try { inst = (await WebAssembly.instantiateStreaming(fetch('underpressure.wasm'), {})).instance; }
-  catch (e) { const b = await (await fetch('underpressure.wasm')).arrayBuffer(); inst = (await WebAssembly.instantiate(b, {})).instance; }
+  const t0 = performance.now(); let inst = null, kind = 'baseline';
+  // SIMD-capable browsers get the simd128 build; everything else (or any SIMD load failure) falls back to the baseline build.
+  if (WASM_SIMD) { try { inst = await instantiateUrl('underpressure-simd.wasm'); kind = 'SIMD'; } catch (e) { console.warn('SIMD wasm unavailable, using baseline:', e); } }
+  if (!inst) inst = await instantiateUrl('underpressure.wasm');
   S.X = inst.exports;
-  $('wasmBadge').textContent = 'WASM ready · ' + (performance.now() - t0).toFixed(0) + ' ms'; $('wasmBadge').classList.add('ok');
+  $('wasmBadge').textContent = 'WASM ' + kind + ' ready · ' + (performance.now() - t0).toFixed(0) + ' ms'; S.wasmKind = kind; $('wasmBadge').classList.add('ok');
 }
 const text = (n) => new TextDecoder().decode(new Uint8Array(S.X.memory.buffer, S.X.upa_text_ptr(), n));
 function wasmOpen(bytes) {

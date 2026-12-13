@@ -1,4 +1,4 @@
-/* libunderpressure v0.1.1 (+ v0.2 streaming ABI) - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
+/* libunderpressure v1.1.0 (+ v0.2 streaming ABI) - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
 #ifndef UNDERPRESSURE_H
 #define UNDERPRESSURE_H
 #include <stddef.h>
@@ -13,6 +13,11 @@ const char *upa_version(void);
 const char *upa_last_error(void);
 /* spatial_json may be NULL; frame_ms <= 0 uses 20 ms; root_a/root_b < 0 = stereo downmix root, else master pair. Returns 0 on success. */
 int32_t upa_encode_file(const char *in_wav, const char *out_upa, const char *spatial_json, double frame_ms, int32_t root_a, int32_t root_b);
+/* Encoder levels for upa_encode_file_level(): LMS cascade preset ceiling (+ long frames for max). upa_encode_file() = default. */
+#define UPA_LEVEL_FAST    0 /* LMS presets 1-5 */
+#define UPA_LEVEL_DEFAULT 1 /* LMS presets 1-6 */
+#define UPA_LEVEL_MAX     2 /* LMS presets 1-8, ~170.7 ms frames at 96 kHz */
+int32_t upa_encode_file_level(const char *in_wav, const char *out_upa, const char *spatial_json, int32_t level, int32_t root_a, int32_t root_b);
 UpaReader *upa_open(const char *path);
 void upa_close(UpaReader *r);
 uint32_t upa_channels(const UpaReader *r);

@@ -87,15 +87,52 @@ impl Header {
 
 #[derive(Clone, Debug)]
 pub enum RootMode { Downmix, Pair(u16, u16) }
+/// Encoder speed/size level. Selects the LMS cascade presets searched per (branch, segment) chain and the frame geometry.
+/// - Fast:    LMS presets 1-5, 20 ms frames x 50 per 1 s segment
+/// - Default: LMS presets 1-6, 20 ms frames x 50 per 1 s segment (used when no level is given)
+/// - Max:     LMS presets 1-8 (adds the 512/1024-tap cascades), 16384-sample-at-96 kHz (~170.7 ms) frames x 6 per segment
+/// UPA_ST_PRESETS (env) or EncodeOptions::lms_presets override the preset list; frame_ms / seg_frames can still be set after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Level { Fast, #[default] Default, Max }
+impl Level {
+    pub const ALL: [Level; 3] = [Level::Fast, Level::Default, Level::Max];
+    pub fn name(self) -> &'static str { match self { Level::Fast => "fast", Level::Default => "default", Level::Max => "max" } }
+    pub fn parse(s: &str) -> Option<Level> { match s.to_ascii_lowercase().as_str() { "fast" => Some(Level::Fast), "default" | "" => Some(Level::Default), "max" => Some(Level::Max), _ => None } }
+    /// LMS cascade presets (crate::lms::PRESETS7, 1-based) searched for integer chains.
+    pub fn lms_presets(self) -> Vec<u8> { match self { Level::Fast => vec![1, 2, 3, 4, 5], Level::Default => vec![1, 2, 3, 4, 5, 6], Level::Max => (1..=8).collect() } }
+    pub fn frame_ms(self) -> f64 { match self { Level::Max => 16384.0 / 96.0, _ => 20.0 } }
+    pub fn seg_frames(self) -> u32 { match self { Level::Max => 6, _ => 50 } }
+}
 #[derive(Clone, Debug)]
 pub struct EncodeOptions { pub frame_ms: f64, pub seg_frames: u32, pub root: RootMode, pub root_pred: bool, pub layout_az: Option<Vec<f64>>,
-    pub spatial_json: Option<String>, pub max_seconds: Option<f64>, pub threads: usize, pub max_order: usize, pub presets: Vec<(String, Vec<u16>)> }
+    pub spatial_json: Option<String>, pub max_seconds: Option<f64>, pub threads: usize, pub max_order: usize, pub presets: Vec<(String, Vec<u16>)>,
+    /// Encoder level (LMS preset ceiling); see Level. Use EncodeOptions::with_level / set_level to also apply its frame geometry.
+    pub level: Level,
+    /// Explicit LMS preset list (1..=8); overrides both the level and UPA_ST_PRESETS when Some.
+    pub lms_presets: Option<Vec<u8>> }
 impl Default for EncodeOptions {
     fn default() -> Self { EncodeOptions { frame_ms: 20.0, seg_frames: 50, root: RootMode::Downmix, root_pred: true, layout_az: None, spatial_json: None,
-        max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![] } }
+        max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![], level: Level::Default, lms_presets: None } }
+}
+impl EncodeOptions {
+    pub fn with_level(level: Level) -> Self { let mut o = EncodeOptions::default(); o.set_level(level); o }
+    /// Sets the level and its frame geometry (frame_ms, seg_frames).
+    pub fn set_level(&mut self, level: Level) { self.level = level; self.frame_ms = level.frame_ms(); self.seg_frames = level.seg_frames(); }
+    /// Effective LMS presets for 24-bit integer chains: lms_presets > UPA_ST_PRESETS > level.
+    pub fn int_lms_presets(&self) -> Vec<u8> {
+        let v = self.lms_presets.clone().or_else(crate::frame::env_presets).unwrap_or_else(|| self.level.lms_presets());
+        v.into_iter().filter(|&p| p >= 1 && p as usize <= crate::lms::PRESETS7.len()).collect()
+    }
+    /// Effective LMS presets for 32-bit float integer-part chains: explicit/env override if set, else the short cascades 1,2,3,5 within the level.
+    pub fn float_lms_presets(&self) -> Vec<u8> {
+        if self.lms_presets.is_some() || crate::frame::env_presets().is_some() { return self.int_lms_presets(); }
+        let lv = self.level.lms_presets(); [1u8, 2, 3, 5].into_iter().filter(|p| lv.contains(p)).collect()
+    }
 }
 #[derive(Debug, Default, Clone)]
-pub struct EncodeStats { pub bytes: u64, pub pcm_bytes: u64, pub secs: f64, pub total_samples: u64, pub frame_size: u32, pub overhead_bytes: u64, pub spatial_static_bytes: u64, pub branch_bytes: Vec<(String, u64)>, pub downmix_master_gain: f64 }
+pub struct EncodeStats { pub bytes: u64, pub pcm_bytes: u64, pub secs: f64, pub total_samples: u64, pub frame_size: u32, pub overhead_bytes: u64, pub spatial_static_bytes: u64, pub branch_bytes: Vec<(String, u64)>, pub downmix_master_gain: f64,
+    /// Mode-8 (stateful) integer channel frames per selected LMS preset: [0] = no LMS, [p] = PRESETS7 preset p.
+    pub lms_preset_frames: [u64; 9] }
 
 fn pan(az: f64) -> (f64, f64) { let s = az.to_radians().sin().clamp(-1.0, 1.0); let th = (s + 1.0) * std::f64::consts::FRAC_PI_4; (th.sin(), th.cos()) }
 struct Downmix { stat: Vec<(f64, f64)>, dynm: Vec<Option<(Vec<f64>, Vec<f64>)>>, md_rate: u64, master: f64 }
@@ -173,7 +210,8 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     if let Some(s) = &sp { let sb = s.static_blob(); hdr.spatial_off = pos; hdr.spatial_len = sb.len() as u64; file.write_all(&sb)?; pos += sb.len() as u64; }
     let mut w = BufWriter::with_capacity(1 << 22, file);
     let window = tukey(fs); let mo = o.max_order; let rp = hdr.root_pred;
-    let mut index: Vec<u8> = Vec::with_capacity(il); let mut br_tot = vec![0u64; branches.len()];
+    let ip = o.int_lms_presets(); let fp = o.float_lms_presets(); let (ip, fp) = (&ip[..], &fp[..]);
+    let mut index: Vec<u8> = Vec::with_capacity(il); let mut lms_cnt = [0u64; 9]; let mut br_tot = vec![0u64; branches.len()];
     // v1.1 mode 8: int branches are coded as whole (branch, segment) chains; several segments are batched so that
     // every thread has work (chains are sequential inside, independent across branches and segments).
     let stateful_int = format == FMT_INT24;
@@ -201,9 +239,9 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
             let fr = |k: usize| (k * fs, (k * fs + fs).min(cnt));
             match (root, chans) {
                 (RootSig::I(l, r), Seg::I(v)) => if b == 0 {
-                    frame::encode_root_chain(l, r, fs, &window, mo).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &r[a..e])) }).collect::<Vec<_>>()
+                    frame::encode_root_chain(l, r, fs, &window, mo, ip).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &r[a..e])) }).collect::<Vec<_>>()
                 } else { let c = brs[b].channel as usize; let rt = if rp { Some([&l[..], &r[..]]) } else { None };
-                    let fv = frame::encode_chain(&v[c], rt, fs, &window, mo); debug_assert_eq!(fv.len(), nfr);
+                    let fv = frame::encode_chain(&v[c], rt, fs, &window, mo, ip); debug_assert_eq!(fv.len(), nfr);
                     fv.into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(H0, &v[c][a..e])) }).collect() },
                 _ => unreachable!(),
             }
@@ -215,7 +253,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         let fr = |k: usize| (k * fs, (k * fs + fs).min(cnt)); let nfr = (cnt + fs - 1) / fs;
         let per = par_map(n_audio, th, |b| -> Vec<(Vec<u8>, u64)> { match (root, chans) {
             (RootSig::F(l, r), _) if b == 0 => (0..nfr).map(|k| { let (a, e) = fr(k); (frame::encode_root_float(&l[a..e], &r[a..e], &window, mo), h_f(h_f(H0, &l[a..e]), &r[a..e])) }).collect(),
-            (_, Seg::F(v)) => { let c = branches[b].channel as usize; frame::encode_float_chain(&v[c], fs, &window, mo).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
+            (_, Seg::F(v)) => { let c = branches[b].channel as usize; frame::encode_float_chain(&v[c], fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
             _ => unreachable!() } });
         per.into_iter().flatten().collect::<Vec<_>>() }).collect()
     } else { batch.iter().map(|(_, cnt, chans, root)| { let cnt = *cnt;
@@ -231,6 +269,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
                     (frame::encode_int_frame(&v[c][a..e], rt, &window, mo), h_i(H0, &v[c][a..e])) }
                 Seg::F(v) => (frame::encode_float_frame(&v[c][a..e], &window, mo), h_f(H0, &v[c][a..e])) } }
         }) }).collect() };
+    for res in &results { for (f, _) in res { if f.len() > 1 && f[0] == 8 { lms_cnt[((f[1] >> 4) as usize).min(8)] += 1; } } }
     for ((s, cnt, _, _), res) in batch.iter().zip(results) {
         let (s, cnt) = (*s, *cnt); let nfr = (cnt + fs - 1) / fs;
         index.extend(pos.to_le_bytes());
@@ -254,7 +293,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     file.write_all(&hb2)?; file.write_all(&index)?; file.sync_all()?;
     Ok(EncodeStats { bytes: pos, pcm_bytes: total * info.block_align as u64, secs: clock() - t0, total_samples: total, frame_size: fs as u32,
         overhead_bytes: (hb.len() + il) as u64, spatial_static_bytes: hdr.spatial_len,
-        branch_bytes: branches.iter().zip(br_tot).map(|(b, t)| (b.name.clone(), t)).collect(), downmix_master_gain: dm.map(|d| d.master).unwrap_or(1.0) })
+        branch_bytes: branches.iter().zip(br_tot).map(|(b, t)| (b.name.clone(), t)).collect(), downmix_master_gain: dm.map(|d| d.master).unwrap_or(1.0), lms_preset_frames: lms_cnt })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

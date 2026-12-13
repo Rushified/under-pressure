@@ -434,15 +434,14 @@ fn restore_w(h: &[i64], res: &[i64], c: &[i32], sh: u32) -> Vec<i64> {
 fn coef_width(co: &[i32]) -> u32 { co.iter().map(|&c| 64 - zz(c as i64).leading_zeros()).max().unwrap_or(0) }
 /// Segment-chain stateful coding (mode 8) on/off; UPA_NO_STATEFUL=1 restores per-frame independent coding.
 pub static STATEFUL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-fn st_presets() -> &'static Vec<u8> {
-    static P: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    P.get_or_init(|| match std::env::var("UPA_ST_PRESETS") { Ok(s) => s.split(',').filter_map(|t| t.trim().parse().ok()).filter(|&p: &u8| p >= 1 && p as usize <= crate::lms::PRESETS7.len()).collect(),
-        Err(_) => (1..=crate::lms::PRESETS7.len() as u8).collect() })
+/// UPA_ST_PRESETS=1,2,.. (comma list of LMS cascade presets 1..=8): explicit env override of the --level preset ceiling.
+pub fn env_presets() -> Option<Vec<u8>> {
+    static P: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("UPA_ST_PRESETS").ok().map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).filter(|&p: &u8| p >= 1 && p as usize <= crate::lms::PRESETS7.len()).collect())).clone()
 }
 /// Encode one (branch, segment) chain of frames. x / root cover the whole segment.
-pub fn encode_chain(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize) -> Vec<Vec<u8>> { encode_chain_p(x, root, fs, window, mo, st_presets()) }
-/// Float integer-part chains: short LMS cascades only (the long ones cost 2x encode / 1.3x decode for <0.05% on noise-like float stems).
-fn float_presets() -> &'static Vec<u8> { static P: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new(); P.get_or_init(|| if std::env::var("UPA_ST_PRESETS").is_ok() { st_presets().clone() } else { vec![1, 2, 3, 5] }) }
+/// presets = LMS cascade presets searched for the chain (see Level::lms_presets).
+pub fn encode_chain(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> { encode_chain_p(x, root, fs, window, mo, presets) }
 pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     use std::sync::atomic::Ordering::Relaxed;
     let n = x.len(); let nfr = (n + fs - 1) / fs;
@@ -530,7 +529,7 @@ pub fn decode_int_frame_ctx(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: 
     let x = decode_int_frame(d, n, root)?; ctx.reset_state(); ctx.push_hist(&x, root); Ok(x)
 }
 /// Level 1 stereo root as a segment chain: one stereo mode per segment, each substream a mode-8 chain.
-pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize) -> Vec<Vec<u8>> {
+pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     let n = l.len(); let nfr = (n + fs - 1) / fs;
     if !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) { return (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_root_int(&l[a..e], &r[a..e], window, mo) }).collect(); }
     let s: Vec<i64> = (0..n).map(|i| l[i] - r[i]).collect(); let m: Vec<i64> = (0..n).map(|i| (l[i] + r[i]) >> 1).collect();
@@ -540,7 +539,7 @@ pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: us
         tot[0] += el + er; tot[1] += el + es; tot[2] += er + es; tot[3] += em + es; }
     let mut mode = 0u8; for i in 1..4 { if tot[i] < tot[mode as usize] { mode = i as u8; } }
     let (a, b): (&[i64], &[i64]) = match mode { 0 => (l, r), 1 => (l, &s), 2 => (r, &s), _ => (&m, &s) };
-    let fa = encode_chain(a, None, fs, window, mo); let fb = encode_chain(b, None, fs, window, mo);
+    let fa = encode_chain(a, None, fs, window, mo, presets); let fb = encode_chain(b, None, fs, window, mo, presets);
     fa.into_iter().zip(fb).map(|(x, y)| pack2(mode, x, y)).collect()
 }
 pub fn decode_root_int_ctx(d: &[u8], n: usize, ca: &mut Ctx, cb: &mut Ctx) -> Result<(Vec<i64>, Vec<i64>)> {
@@ -562,7 +561,8 @@ pub fn decode_root_int_ctx(d: &[u8], n: usize, ca: &mut Ctx, cb: &mut Ctx) -> Re
 // [9][emax][uvarint len][mode-8 (or other int-mode) body of the integer part][raw shifted-out bits + escapes].
 // ---------------------------------------------------------------------------------------------------------------
 pub static FLOAT_CHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize) -> Vec<Vec<u8>> {
+/// Float integer-part chains use EncodeOptions::float_lms_presets (short cascades: the long ones cost 2x encode / 1.3x decode for <0.05% on noise-like float stems).
+pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     let n = x.len(); let nfr = (n + fs - 1) / fs;
     let stateless = || (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_float_frame(&x[a..e], window, mo) }).collect::<Vec<_>>();
     if !FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed) || !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) || x.iter().all(|&b| b == 0) { return stateless(); }
@@ -570,7 +570,7 @@ pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize) -> Ve
     for &b in x { let e = (b >> 23) & 0xff; if e == 255 || (e == 0 && (b & 0x7fffff) != 0) { return stateless(); } if e > emax { emax = e; } }
     if emax == 0 { return stateless(); }
     let v: Vec<i64> = x.iter().map(|&b| { let e = (b >> 23) & 0xff; if e == 0 { return 0; } let d = emax - e; let m = (b & 0x7fffff) | 0x800000; let i = if d >= 24 { 0 } else { (m >> d) as i64 }; if b >> 31 == 1 { -i } else { i } }).collect();
-    let bodies = encode_chain_p(&v, None, fs, window, mo, float_presets());
+    let bodies = encode_chain_p(&v, None, fs, window, mo, presets);
     let out: Vec<Vec<u8>> = bodies.into_iter().enumerate().map(|(k, body)| {
         let a = k * fs; let e = (a + fs).min(n);
         let mut o = vec![9u8, emax as u8]; put_uv(&mut o, body.len() as u64); o.extend(body);

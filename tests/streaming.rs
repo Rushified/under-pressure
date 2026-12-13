@@ -45,7 +45,7 @@ fn check_file(p: &str) {
     assert_eq!(unsafe { upa_bytes_read(r) }, mem.read);
     let nseg = unsafe { upa_segment_count(r) }; assert_eq!(nseg, hdr.nseg); assert_eq!(unsafe { upa_segment_samples(r) } as u64, hdr.seg_samples());
     let bps = hdr.bytes_per_sample();
-    let dec = unsafe { upa_dec_open(bytes.as_ptr(), hl as usize) }; assert!(!dec.is_null());
+    let dec = unsafe { upa_dec_open(bytes.as_ptr(), hl as usize) }; assert!(!dec.is_null()); let mut corrupt_rejected = 0usize;
     for (name, ch) in sels(hdr.channels as i32) {
         let sel: Vec<Sel> = ch.iter().map(|&c| if c < 0 { Sel::Root } else { Sel::Ch(c as u16) }).collect();
         let refb = reference(p, &sel); let nout: usize = sel.iter().map(|s| if *s == Sel::Root { 2 } else { 1 }).sum();
@@ -69,7 +69,11 @@ fn check_file(p: &str) {
             assert_eq!(unsafe { upa_dec_decode(dec, pk.as_ptr(), pk.len(), w.as_mut_ptr() as *mut c_void, w.len() * 4) }, 0, "{} {} packet seg {}", p, name, s);
             for (i, &x) in w.iter().enumerate() { let e = &buf[i * bps..i * bps + bps]; let exp = if bps == 4 { u32::from_le_bytes(e.try_into().unwrap()) } else { (e[0] as u32) << 8 | (e[1] as u32) << 16 | (e[2] as u32) << 24 }; assert_eq!(x, exp, "packet sample {}", i); }
             // corrupt payload -> checksum error, never a crash
-            if pk.len() > 40 { let mut bad = pk.clone(); let k = bad.len() - 3; bad[k] ^= 0x55; assert_ne!(unsafe { upa_dec_decode(dec, bad.as_ptr(), bad.len(), w.as_mut_ptr() as *mut c_void, w.len() * 4) }, 0, "corrupt packet must fail its checksum"); }
+            // (the per-segment checksum covers the decoded samples, so a flip that lands in final-byte padding may legitimately
+            //  decode to the identical PCM; what must never happen is rc == 0 with different samples)
+            if pk.len() > 40 { for k in [pk.len() - 3, pk.len() - pk.len() / 3] { let mut bad = pk.clone(); bad[k] ^= 0x55; let mut w2 = vec![0u32; w.len()];
+                let rc = unsafe { upa_dec_decode(dec, bad.as_ptr(), bad.len(), w2.as_mut_ptr() as *mut c_void, w2.len() * 4) };
+                if rc != 0 { corrupt_rejected += 1; } else { assert_eq!(w2, w, "corrupt packet decoded without error must still be bit-exact"); } } }
         }
         assert_eq!(total, refb.len(), "{} {} all samples", p, name);
     }
@@ -78,6 +82,7 @@ fn check_file(p: &str) {
     assert_ne!(unsafe { upa_decode_segment(r, 0, all.as_ptr(), all.len() as u32, tiny.as_mut_ptr(), 4, &mut got) }, 0);
     assert_ne!(unsafe { upa_decode_segment(r, nseg, all.as_ptr(), all.len() as u32, tiny.as_mut_ptr(), 4, &mut got) }, 0);
     assert_ne!(unsafe { upa_dec_packet_info(dec, [1u8, 0, 1].as_ptr(), 3, &mut 0, &mut 0) }, 0);
+    assert!(corrupt_rejected > 0, "{}: corrupted packets must be rejected by the checksum", p);
     unsafe { upa_dec_close(dec); upa_close(r); }
     eprintln!("{}: {} bytes, open read {} B, all segments/selections bit-exact (segment + packet)", p, fsize, hl + hdr.index_len() as u64);
 }

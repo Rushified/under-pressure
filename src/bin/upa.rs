@@ -26,7 +26,7 @@ fn run() -> Result<()> {
               if std::env::var("UPA_NO_LMS").is_ok() { underpressure::frame::LMS.store(false, Relaxed); }
               if std::env::var("UPA_NO_STATEFUL").is_ok() { underpressure::frame::STATEFUL.store(false, Relaxed); }
               if std::env::var("UPA_NO_FLOAT_CHAIN").is_ok() { underpressure::frame::FLOAT_CHAIN.store(false, Relaxed); } }
-            if fl.get("level").map(|s| s.as_str()) == Some("max") { o.frame_ms = 16384.0 / 96.0; o.seg_frames = 6; }
+            if let Some(v) = fl.get("level") { o.set_level(Level::parse(v).ok_or_else(|| UpaError(format!("--level must be fast|default|max, got {:?}", v)))?); }
             if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
             if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
             if let Some(v) = fl.get("max-order") { o.max_order = v.parse().map_err(|_| UpaError("max-order".into()))?; }
@@ -78,7 +78,7 @@ fn run() -> Result<()> {
             for (b, br) in h.branches.iter().enumerate() { println!("  [{}] L{} kind={} ch={} {} bytes={}", b, br.level, br.kind, br.channel, br.name, tot[b]); }
             for (n, l) in &h.presets { println!("  preset {} = {:?}", n, l); }
         }
-        _ => { eprintln!("usage: upa encode|decode|verify|info ..."); std::process::exit(2); }
+        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: LMS presets 1-5 | default (omitted): 1-6 | max: 1-8 + long frames; UPA_ST_PRESETS=1,2,.. overrides"); std::process::exit(2); }
     }
     Ok(())
 }

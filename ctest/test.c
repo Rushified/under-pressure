@@ -28,5 +28,16 @@ int main(void) {
     unsigned char *dec = malloc(dl); size_t got = fread(dec, 1, dl, f); fclose(f);
     int ok = got == dl && memcmp(dec, pcm, dl) == 0;
     printf("bit-exact=%s bytes_read all=%llu ch2=%llu root=%llu\n", ok ? "yes" : "NO", (unsigned long long)b_all, (unsigned long long)b_one, (unsigned long long)b_root);
-    return ok && b_one < b_all ? 0 : 1;
+    /* v1.1 levels: fast / default / max must all round-trip bit-exact */
+    const char *ln[3] = {"fast", "default", "max"}; int lok = 1;
+    for (int L = 0; L < 3; L++) {
+        if (upa_encode_file_level("/tmp/upa_c_in.wav", "/tmp/upa_c_lv.upa", NULL, L, -1, -1) != 0) { printf("level %s encode failed: %s\n", ln[L], upa_last_error()); return 1; }
+        UpaReader *q = upa_open("/tmp/upa_c_lv.upa"); uint64_t bq = 0;
+        if (!q || upa_decode_to_wav(q, "/tmp/upa_c_lv.wav", all, 3, &bq) != 0) { printf("level %s decode failed\n", ln[L]); return 1; }
+        upa_close(q); f = fopen("/tmp/upa_c_lv.wav", "rb"); fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, sz - dl, SEEK_SET);
+        got = fread(dec, 1, dl, f); fclose(f); int e = got == dl && memcmp(dec, pcm, dl) == 0; lok &= e;
+        printf("level %-7s bit-exact=%s bytes=%llu\n", ln[L], e ? "yes" : "NO", (unsigned long long)bq);
+    }
+    if (upa_encode_file_level("/tmp/upa_c_in.wav", "/tmp/upa_c_lv.upa", NULL, 7, -1, -1) == 0) { printf("bad level accepted\n"); return 1; }
+    return ok && lok && b_one < b_all ? 0 : 1;
 }
