@@ -1,4 +1,4 @@
-# Under Pressure SDK (v0.2.0)
+# Under Pressure SDK (v1.2.1)
 
 C and Rust SDKs for **Under Pressure (.upa)**, the lossless 3-level tree codec (Level 1 stereo root → Level 2 master channels → Level 3 spatial leaves).
 
@@ -25,7 +25,7 @@ The SDK reads the header and the front-loaded tree index once. That takes 3 smal
 
 This is the native version of the reader API proposed in `integrations/ffmpeg/include/underpressure_ext.h` (`upa_open_io` / `upa_decode_segment`). The ffmpeg `compat/upa_ext_shim.c` bridge decodes the whole selection to a temporary WAV. The SDK does not. Names map like this: `upa_open_io → upa_stream_open_io`, `upa_segment_count/samples → upa_stream_info`, `upa_decode_segment → upa_stream_decode_segment` (same packed little-endian layout). `UpaStreamIO` uses the same layout as `UpaIO`. The packet decoder (`upa_dec_*`) is not in the SDK yet.
 
-Measured on the v1.1 repo samples in `docs/samples/` (`--level default`; wtc = 11 ch / 24-bit / 96 kHz, 9.5 s, **8.35 MB**; orbit = 12 ch / 48 kHz, 12 s, **4.02 MB**):
+Measured on the repo samples in `docs/samples/` (`--level default`; wtc = 11 ch / 24-bit / 96 kHz, 9.5 s, **8.35 MB**; orbit = 12 ch / 48 kHz, 12 s, **4.02 MB**):
 
 | Selection | Bytes read (whole file) | Requests for one segment |
 |---|---|---|
@@ -89,7 +89,7 @@ Examples: `cargo run --release --example stream_decode -- in.upa out.wav root|al
 
 1. To open the file, GET `bytes=0-11`, then the rest of the header, then the index. That is 3 requests and about 1–1.2 KB for the samples.
 2. For each segment you play, call `upa_stream_segment_ranges()` or `segment_ranges()` and issue those ranges. That is usually 1 request (the root, or every channel) or 2 (root + one channel, because int24 channels are predicted from the root).
-3. Start with `Selection::Root` for instant previews (about 19% of the bytes on wtc, 31% on the orbit demo). To upgrade, request more channels for the next segment. Segments are independent, so you can switch at any 1-second boundary.
+3. Start with `Selection::Root` for instant previews. The Level 1 stereo root typically accounts for ~18–31% of a `.upa` file, depending on channel count and inter-channel correlation (18.8% of the bytes on wtc, 30.8% on the orbit demo). To upgrade, request more channels for the next segment. Segments are independent, so you can switch at any 1-second boundary.
 4. Level 3 metadata costs a few KB (`spatial_json`), so a renderer or radar can fetch it before any audio.
 
 ## Getting DAW latency under 5 ms
@@ -97,13 +97,13 @@ Examples: `cargo run --release --example stream_decode -- in.upa out.wav root|al
 - Set the audio-device buffer to **≤ 5 ms**: 64/128/256 frames at 48 kHz = 1.33 / 2.67 / 5.33 ms; at 96 kHz = 0.67 / 1.33 / 2.67 ms. The plugin adds **0 samples** of latency because audio is decoded ahead.
 - **Never decode on the audio thread.** One segment costs 5–45 ms to decode, which is longer than a 5 ms buffer. Decode on a worker thread (`rt::Player`, or `integrations/daw-plugins/core/upa_daw_engine`) into an SPSC ring holding at least 1 segment. The callback only pops.
 - Allocate everything before processing starts (`prepare(max_frames)`, ring storage). The CLAP harness counted **0 heap allocations** on the audio thread.
-- Seeks and root/all switches are serviced in **35–40 ms** at 48 kHz (orbit) and **75–150 ms** at 96 kHz / 11 ch (wtc) with v1.1 `default` segments (one segment decode). During that time the engine outputs silence, keeps host time moving, and then drops exactly the frames the host has passed. Playback lines back up with the host timeline to the sample. To make jumps instant, keep a second engine pre-rolled at loop or cue points.
+- Seeks and root/all switches are serviced in **35–40 ms** at 48 kHz (orbit) and **75–150 ms** at 96 kHz / 11 ch (wtc) with `--level default` segments (one segment decode). During that time the engine outputs silence, keeps host time moving, and then drops exactly the frames the host has passed. Playback lines back up with the host timeline to the sample. To make jumps instant, keep a second engine pre-rolled at loop or cue points.
 - Use `upa_stream_set_threads(s, 2)` for the bed (11–16 ch at 96 kHz) so a segment decodes well within 1 s of audio.
 
-## How this was verified (Dec 12, 2026, v1.1.0, in-repo)
+## How this was verified (Dec 12, 2026, v1.2.1, in-repo)
 
-Run from inside the libunderpressure repo (branch `v1.1-tuning`, `sdk/` at the repo root, `libunderpressure = { path = ".." }`), against the v1.1 `--level default` samples in `docs/samples/`.
+Run from inside the libunderpressure repo (branch `v1.1-tuning`, `sdk/` at the repo root, `libunderpressure = { path = ".." }`), against the `--level default` samples in `docs/samples/`.
 
 - `cargo test --release --workspace`: 4/4 pass. Streamed decode is byte-identical to libunderpressure's whole-file decode for all channels, the root, and single channels on both samples. The spatial JSON matches the codec's rebuild. The SPSC ring passed a 1M-sample two-thread test. Seek offsets are exact.
 - C SDK (`cd sdk/c && make && make test`): examples built with `-std=c11 -Wall -Wextra -Wpedantic`, **0 warnings**. `decode_wav` output is **bit-identical** to `upa decode` for all/root on both samples (30,096,000 / 5,472,000 / 20,736,000 / 3,456,000 PCM bytes); `selective_stream` and `inspect_spatial` run clean.
-- CMake and pkg-config files are written but were **not run here** (the box has no `cmake`); `make` and the manual `-l` flags were used instead.
+- CMake 4.5.1: `cmake -S sdk/c` configure + build (`-Wall -Wextra -Werror`, 0 warnings) + install to a staging prefix; the installed `underpressure.pc` reports `1.2.1`, and a test program built with `pkg-config --cflags --libs --static underpressure` prints `upa_sdk_version() = 1.2.1`. GitHub Actions (`.github/workflows/ci.yml`) repeats this on Linux and builds the SDK with CMake on macOS.

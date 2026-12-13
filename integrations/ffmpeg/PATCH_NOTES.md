@@ -8,7 +8,7 @@ New files (added by the patch): `libavformat/upadec.c`, `libavcodec/libunderpres
 
 | File | Change |
 |---|---|
-| `configure` | help line `--enable-libunderpressure`; `libunderpressure` added to `EXTERNAL_LIBRARY_LIST`; `libunderpressure_decoder_deps="libunderpressure"`; detection `require_pkg_config libunderpressure "underpressure >= 0.2.0" underpressure_ext.h upa_dec_open` |
+| `configure` | help line `--enable-libunderpressure`; `libunderpressure` added to `EXTERNAL_LIBRARY_LIST`; `libunderpressure_decoder_deps="libunderpressure"`; detection `require_pkg_config libunderpressure "underpressure >= 1.2.1" underpressure_ext.h upa_dec_open` |
 | `libavformat/Makefile` | `OBJS-$(CONFIG_UPA_DEMUXER) += upadec.o` |
 | `libavformat/allformats.c` | `extern const FFInputFormat ff_upa_demuxer;` |
 | `libavcodec/Makefile` | `OBJS-$(CONFIG_LIBUNDERPRESSURE_DECODER) += libunderpressuredec.o` |
@@ -27,6 +27,6 @@ Because libunderpressure is a Rust `staticlib`, `underpressure.pc` carries `Libs
 `--pkg-config-flags=--static` when linking statically (as FFmpeg does for most Rust-built libs).
 
 ## Design choices worth a reviewer's attention
-* **Two exposures of the same container.** `upa_output=packet` (compressed "UPK1" packets + header as extradata -> `libunderpressure` decoder) is the upstream-shaped design: the demuxer is pure container code with **no external-library dependency**. `upa_output=pcm` lets the demuxer decode through libunderpressure so stock players work with only the demuxer; it is the default **until** the v0.2 packet-decoder ABI (`upa_dec_*`) exists, and should flip to `packet` then.
-* **Selective reads.** `upa_mode=stereo_root` (or `upa_channels`/`upa_preset`) makes the demuxer read only the needed branch byte ranges of each 1-s segment (the Level 1 root is ~19-21 % of the file) - the same rule libunderpressure uses (`need[0] = root selected || (root_pred && any channel selected)`).
+* **Two exposures of the same container.** `upa_output=packet` (compressed "UPK1" packets + header as extradata -> `libunderpressure` decoder) is the upstream-shaped design: the demuxer is pure container code with **no external-library dependency**. `upa_output=pcm` lets the demuxer decode through libunderpressure so stock players work with only the demuxer; it is the default **until** the packet-decoder ABI (`upa_dec_*`, now native in libunderpressure 1.2.1) is adopted, and should flip to `packet` then.
+* **Selective reads.** `upa_mode=stereo_root` (or `upa_channels`/`upa_preset`) makes the demuxer read only the needed branch byte ranges of each 1-s segment (the Level 1 root is typically ~18-31 % of the file, depending on channel count and inter-channel correlation) - the same rule libunderpressure uses (`need[0] = root selected || (root_pred && any channel selected)`).
 * **Seeking** is segment granular (1 s, every packet is a keyframe); `AVSEEK_FLAG_BACKWARD` selects the containing segment, otherwise the next boundary.

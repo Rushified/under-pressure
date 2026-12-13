@@ -1,4 +1,4 @@
-/* libunderpressure v1.1.0 (+ v0.2 streaming ABI) - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
+/* libunderpressure v1.2.1 (+ streaming ABI, UPA_STREAMING_ABI 1) - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
 #ifndef UNDERPRESSURE_H
 #define UNDERPRESSURE_H
 #include <stddef.h>
@@ -28,7 +28,7 @@ uint32_t upa_frame_size(const UpaReader *r);
 uint32_t upa_branch_count(const UpaReader *r);
 /* channels[i] = -1 selects the Level 1 stereo root. Only the needed branch byte ranges are read. Returns 0 on success. */
 int32_t upa_decode_to_wav(UpaReader *r, const char *out_wav, const int32_t *channels, uint32_t n, uint64_t *bytes_read);
-/* ---- v0.2 streaming ABI (additive; same contract as underpressure_ext.h, UPA_EXT_API_VERSION 1) ---- */
+/* ---- streaming ABI (UPA_STREAMING_ABI 1, additive; same contract as underpressure_ext.h, UPA_EXT_API_VERSION 1) ---- */
 #define UPA_STREAMING_ABI 1
 #ifndef UPA_EXT_API_VERSION
 #define UPA_EXT_API_VERSION 1

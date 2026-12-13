@@ -3,11 +3,12 @@
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>com.underpressure.player.au</string>
   <key>CFBundleName</key><string>UnderPressurePlayer</string>
-  <key>CFBundleVersion</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>1.2.1</string>
+  <key>CFBundleShortVersionString</key><string>1.2.1</string>
   <key>CFBundlePackageType</key><string>BNDL</string>
   <key>AudioComponents</key><array><dict>
     <key>type</key><string>augn</string><key>subtype</key><string>upaP</string><key>manufacturer</key><string>UPrs</string>
-    <key>name</key><string>Under Pressure: Player</string><key>version</key><integer>512</integer>
+    <key>name</key><string>Under Pressure: Player</string><key>version</key><integer>66049</integer>
     <key>factoryFunction</key><string>UnderPressurePlayerAUFactory</string><key>sandboxSafe</key><true/>
     <key>tags</key><array><string>Generator</string><string>Spatial</string></array>
   </dict></array>

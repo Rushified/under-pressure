@@ -8,7 +8,7 @@ unsafe fn cs<'a>(p: *const c_char) -> Option<&'a str> { if p.is_null() { None } 
 /// file = Some(path) for upa_open(); None for upa_open_io() readers (decoded through their callback I/O).
 pub struct UpaReader { file: Option<String>, inner: UpaFile, scratch: Vec<u8> }
 
-#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"1.1.0\0".as_ptr() as *const c_char }
+#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"1.2.1\0".as_ptr() as *const c_char }
 #[no_mangle] pub extern "C" fn upa_last_error() -> *const c_char { LAST.with(|l| l.borrow().as_ptr()) }
 /// root_a/root_b < 0 selects the stereo downmix root; otherwise the pair of master channels is the root.
 #[no_mangle] pub unsafe extern "C" fn upa_encode_file(in_wav: *const c_char, out_upa: *const c_char, spatial_json: *const c_char, frame_ms: f64, root_a: i32, root_b: i32) -> i32 {
@@ -61,7 +61,7 @@ pub struct UpaReader { file: Option<String>, inner: UpaFile, scratch: Vec<u8> }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// v0.2 streaming ABI (additive): caller-supplied I/O, per-segment decode, UPK1 packet decoder.
+// Streaming ABI (UPA_STREAMING_ABI 1, additive): caller-supplied I/O, per-segment decode, UPK1 packet decoder.
 // Same contract as integrations/ffmpeg/include/underpressure_ext.h (UPA_EXT_API_VERSION 1).
 // ---------------------------------------------------------------------------------------------------------------
 pub type UpaReadAtFn = unsafe extern "C" fn(opaque: *mut c_void, off: u64, buf: *mut c_void, len: usize) -> i32;

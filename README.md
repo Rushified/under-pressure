@@ -2,7 +2,7 @@
 
 **Original lossless hi-res & 360° spatial audio compression format — Rust/C codec library, streaming C ABI, and live WebAssembly player.**
 
-[▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v1.1.0
+[▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v1.2.1
 
 `libunderpressure` is the reference encoder/decoder. Every sample is restored **bit-exact** (24-bit integer or 32-bit float), and per-segment checksums are verified on every decode.
 
@@ -16,7 +16,9 @@ A `.upa` file is a tree, not a flat interleaved stream. A front-loaded byte-offs
 | **2** | **Primary Channel Branches** | One independently addressable branch per discrete channel (bed speakers, objects, extra mics). Integer branches may be predicted from the root | Surround rigs, DAWs, mixing and editing |
 | **3** | **Spatial Leaves** | Per-object spatial metadata (azimuth, elevation, distance, gain… at the metadata frame rate) attached to its channel branch, plus a static template. The original spatial JSON is rebuilt byte-for-byte | Object renderers, binaural/HRTF, spatial radar |
 
-Codec profile 0x02 (v1.1): per (branch, 1 s segment) **stateful chains** (frame mode 8) — integer-exact LPC (order ≤ 32) with warm history and coefficient reuse, then one continuous **SIMD sign-sign LMS cascade** (Q14, up to 1024+256+16 taps, bit-identical on SSE2 / AVX2 / WASM SIMD128 / scalar), then adaptive-scale rANS with table reuse. State resets at every segment boundary, so 1 s seeking and Level 2 branch independence are unchanged. Float32 is bit-exact through a per-segment max-exponent split (mode 9). v1.1 decoders read every v1.0 (profile 0x01) file.
+**How big is Level 1?** The stereo root typically accounts for **~18–31% of the `.upa` file**, depending on channel count and inter-channel correlation: the more channels there are, and the less well Level 2 compresses relative to the root, the smaller the root's share. Examples: **18.8%** on the 11-ch 24/96 studio master clip (`wtc_studio_11ch_24_96.upa`, pair root) and **30.8% (~31%)** on the 12-ch `spatial_orbit_demo.upa` (downmix root), where the stateful LMS stage compresses the Level 2 channels so hard that the root becomes a larger share of a much smaller file. Stereo-only playback therefore reads roughly a fifth to a third of the bytes.
+
+Codec profile 0x02 (v1.1): per (branch, 1 s segment) **stateful chains** (frame mode 8) — integer-exact LPC (order ≤ 32) with warm history and coefficient reuse, then one continuous **SIMD sign-sign LMS cascade** (Q14, up to 1024+256+16 taps, bit-identical on SSE2 / AVX2 / WASM SIMD128 / scalar), then adaptive-scale rANS with table reuse. State resets at every segment boundary, so 1 s seeking and Level 2 branch independence are unchanged. Float32 is bit-exact through a per-segment max-exponent split (mode 9). Current decoders read every v1.0 (profile 0x01) file.
 
 ## Encoder levels
 
@@ -28,7 +30,7 @@ Codec profile 0x02 (v1.1): per (branch, 1 s segment) **stateful chains** (frame 
 
 Every level writes the same bitstream and decodes with the same decoder; the level only bounds what the encoder searches (and therefore how much decode work a file can ask for). 32-bit float stems always use the short cascades 1, 2, 3, 5. `UPA_ST_PRESETS=1,2,…` (env) or `EncodeOptions::lms_presets` override the preset list; `--frame-ms` / `--seg-frames` still override the frame geometry.
 
-## Verified v1.1 benchmarks
+## Verified v1.2.1 benchmarks
 
 **11-ch 24-bit / 96 kHz studio master** (Kimiko Ishizaka, *The Open Well-Tempered Clavier*, Public Domain), 603.50 MB PCM, 8 threads, `--root pair:0,1`. Every Under Pressure row is a 100% bit-exact round trip (all 201,168,000 samples compared, plus a root-only verify); decode = native `upa decode`, median of 3. WASM = the 9.5 s `wtc10` excerpt (11 ch) decoded in Node 24, 0 mismatched samples.
 
@@ -42,16 +44,16 @@ Every level writes the same bitstream and decodes with the same decoder; the lev
 | FLAC `-5` | 180.94 MB | 29.98% | 4.2 s | 3.5 s | — | — | — |
 | WavPack `-hhx6` | 177.53 MB | 29.42% | 424.3 s | 3.7 s | — | — | — |
 
-`--level default` is 12.1 MB smaller than FLAC `-8 -e -p` with 15× faster encoding and faster decoding; `--level max` is 15.3 MB smaller. Level 1 (stereo root) playback reads under 19% of any file. FLAC/WavPack numbers are from the same machine (`bench/`); FLAC caps at 8 channels, so the 11 channels are split 8 + 3.
+`--level default` is 12.1 MB smaller than FLAC `-8 -e -p` with 15× faster encoding and faster decoding; `--level max` is 15.3 MB smaller. Level 1 (stereo root) playback reads 18.84–18.86% of this file; across files the Level 1 stereo root typically accounts for ~18–31% of a `.upa` file, depending on channel count and inter-channel correlation (see "How big is Level 1?" above). FLAC/WavPack numbers are from the same machine (`bench/`); FLAC caps at 8 channels, so the 11 channels are split 8 + 3.
 
 **Dream clip**, 30 s, 128 channels (7.2.4 bed + 115 objects), 32-bit float / 384 kHz, 5.90 GB PCM, default level: **3,511.07 MB (59.53%)**, 103.1 s encode, 28.7 s decode, 100% bit-exact (1,474,560,000 samples) with the spatial JSON rebuilt byte-identical.
 
-### Bundled web demo clips (`docs/samples/`, v1.1 `--level default`)
+### Bundled web demo clips (`docs/samples/`, `--level default`)
 
-| Clip | Format | Size (v1.0 → v1.1) | Of raw PCM | WASM SIMD decode, Node 24 (L1 / L1+L2) | Baseline WASM (L1 / L1+L2) |
-|---|---|---|---|---|---|
-| `wtc_studio_11ch_24_96.upa` — 9.5 s from 1:52 of the studio master, 50 ms fades, pair root = Main 1 L/R | 11 ch, 24-bit / 96 kHz | 9.88 MB → **8.35 MB** | 27.75% | 227 ms (42× RT) / 1,236 ms (7.7× RT) | 733 ms / 3,658 ms (2.6× RT) |
-| `spatial_orbit_demo.upa` — original 12 s synth piece, 7.1 bed + 4 orbiting objects, 100 Hz spatial leaves | 12 ch, 24-bit / 48 kHz | 7.98 MB → **4.02 MB** | 19.40% | 97 ms (124× RT) / 707 ms (17× RT) | 173 ms / 1,914 ms (6.3× RT) |
+| Clip | Format | Size (profile 0x01 → 0x02) | Level 1 root share | Of raw PCM | WASM SIMD decode, Node 24 (L1 / L1+L2) | Baseline WASM (L1 / L1+L2) |
+|---|---|---|---|---|---|---|
+| `wtc_studio_11ch_24_96.upa` — 9.5 s from 1:52 of the studio master, 50 ms fades, pair root = Main 1 L/R | 11 ch, 24-bit / 96 kHz | 9.88 MB → **8.35 MB** | 18.8% | 27.75% | 227 ms (42× RT) / 1,236 ms (7.7× RT) | 733 ms / 3,658 ms (2.6× RT) |
+| `spatial_orbit_demo.upa` — original 12 s synth piece, 7.1 bed + 4 orbiting objects, 100 Hz spatial leaves | 12 ch, 24-bit / 48 kHz | 7.98 MB → **4.02 MB** | 30.8% | 19.40% | 97 ms (124× RT) / 707 ms (17× RT) | 173 ms / 1,914 ms (6.3× RT) |
 
 Both clips decode through both wasm builds with **0 mismatched samples** against the source WAV, and the spatial JSON is rebuilt byte-identical (`wasm/test_node.js`).
 
@@ -137,7 +139,7 @@ printf("%llu bytes read so far", (unsigned long long)upa_bytes_read(r));
 upa_close(r);
 ```
 
-Output is interleaved packed little-endian PCM exactly as in a WAV data chunk (3 bytes int24 / 4 bytes float32). `upa_segment_count`, `upa_segment_samples`, `upa_bytes_read`, and `upa_dec_open/upa_dec_packet_info/upa_dec_decode/upa_dec_close` (decoder for the "UPK1" segment packets produced by the FFmpeg demuxer; output: 32-bit words, int24 MSB-aligned or float) complete the set. Contract: `integrations/ffmpeg/include/underpressure_ext.h` (`UPA_EXT_API_VERSION 1`); tests: `tests/streaming.rs`. FFmpeg and VLC link this native ABI directly; the old temp-WAV bridge (`integrations/ffmpeg/compat/upa_ext_shim.c`) is only for pre-v0.2 libraries.
+Output is interleaved packed little-endian PCM exactly as in a WAV data chunk (3 bytes int24 / 4 bytes float32). `upa_segment_count`, `upa_segment_samples`, `upa_bytes_read`, and `upa_dec_open/upa_dec_packet_info/upa_dec_decode/upa_dec_close` (decoder for the "UPK1" segment packets produced by the FFmpeg demuxer; output: 32-bit words, int24 MSB-aligned or float) complete the set. Contract: `integrations/ffmpeg/include/underpressure_ext.h` (`UPA_EXT_API_VERSION 1`); tests: `tests/streaming.rs`. FFmpeg and VLC link this native ABI directly; the old temp-WAV bridge (`integrations/ffmpeg/compat/upa_ext_shim.c`) is only for older libraries without `UPA_STREAMING_ABI`.
 
 ## Project layout
 
@@ -172,6 +174,18 @@ integrations/vlc/test/run_tests.sh
 - Listening rig: **Cybertruck Cabin** (equal-power speakers, cabin EQ and a short room), **WH-1000XM4** (HRTF binaural), **Basic Stereo**
 - Telemetry: sample rate, bit depth, channels, raw PCM vs `.upa` vs selective bytes, ratio, WASM decode time and × real-time
 - WebAssembly SIMD when the browser supports it, baseline WASM otherwise
+
+## Versioning (`A.B.C`)
+
+All components (codec crate, CLI, C headers, WASM build, Rust and C SDKs, FFmpeg/VLC integrations, DAW plugins, pkg-config/CMake packages) share one version, currently **1.2.1**:
+
+| Part | Meaning | Now |
+|---|---|---|
+| **A** | Primary build: core functionality and file layout | 1 |
+| **B** | Supporting build-outs and minor changes: major polish and refinements, added plugins / SDKs / compatibility | 2 |
+| **C** | Minor fixes and polishes: slight adjustments, bug fixes and other small items | 1 |
+
+Wire-format and ABI contract numbers are versioned separately and only change when the contract does: container `UPA1` version 1, codec profiles `0x01` / `0x02`, `UPA_STREAMING_ABI 1`, `UPA_EXT_API_VERSION 1`. The "v1.0 / v1.1" labels in the development history below name codec revisions (profile 0x01 / 0x02), not release versions.
 
 ## License
 
@@ -224,7 +238,9 @@ Frame mode 8 carries state across the frames of one (branch, 1 s segment) chain 
 | `--level max` encode / decode | 25.3 s / 6.0 s | 25.1 s / 6.5 s |
 
 
-### v1.1.0 polish
+### 1.2.1: levels, integrations, SDKs, CI (release alignment)
+
+- All components aligned to version 1.2.1 under the `A.B.C` scheme above; `integrations/` (FFmpeg, VLC, DAW plugins) and `sdk/` (Rust + C) moved into this repo; GitHub Actions CI (`.github/workflows/ci.yml`) on Linux and macOS.
 
 - `--level fast|default|max` (`Level` enum, `EncodeOptions::with_level`, `upa_encode_file_level`) with the LMS preset ceilings 1-5 / 1-6 / 1-8; default drops the 512/1024-tap cascades for ~1.5x faster decode at +0.5 points of size (26.76% vs 26.23%).
 - A high-order (up to 128) refined LPC experiment (covariance / IRLS fits, decode-cost-aware selection) saved <= 0.08% and was not adopted; it is archived on branch `archive/v1.1-high-lpc`.

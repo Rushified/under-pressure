@@ -23,7 +23,7 @@ Under Pressure lossless tree-audio files. Step 2 of the adoption order (after FF
 
 | Option | Values | Meaning |
 |---|---|---|
-| `--upa-mode` | `all` (default), `root`, `auto` | `all`: every discrete channel (Level 2 bed). `root`: only the Level 1 stereo root (reads ~20% of the file). `auto`: `all` when VLC can render the channel count (<= 9 in VLC 3), otherwise `root`. |
+| `--upa-mode` | `all` (default), `root`, `auto` | `all`: every discrete channel (Level 2 bed). `root`: only the Level 1 stereo root (typically reads ~18–31% of the file, depending on channel count and inter-channel correlation). `auto`: `all` when VLC can render the channel count (<= 9 in VLC 3), otherwise `root`. |
 | `--upa-channels` | e.g. `0,1,4-7`, `root,4-6,9`, `bed`, `objects` | Overrides `--upa-mode`: 0-based channel indices, ranges, `root` (2 channels), or a preset name stored in the file. |
 
 VLC 3's audio output renders at most 9 channels; for the 11/12-channel samples `--upa-mode=all` is right
@@ -48,14 +48,14 @@ Overrides: `make UPA_LIB=/path/libunderpressure.a UPA_INC=/path/include UPA_EXT_
 libunderpressure is linked **statically** and every symbol except `vlc_entry*` is hidden
 (`src/libupa_plugin.map`), so the plugin has no runtime dependency beyond libc and libvlccore.
 
-**True segment-by-segment streaming.** The plugin links libunderpressure's native v0.2 streaming ABI
+**True segment-by-segment streaming.** The plugin links libunderpressure's native streaming ABI (`UPA_STREAMING_ABI 1`, libunderpressure 1.2.1)
 (`upa_open_io`, `upa_segment_count/samples`, `upa_decode_segment`, declared in `underpressure.h`); caller
 I/O is wired to VLC's `stream_t`, so local files, HTTP and any other seekable VLC access work the same way.
 Opening reads only the header + index (~1.1–2.2 KB for the samples) and each segment reads only the byte
 ranges of the selected branches of that one segment. No bridge is compiled, no temp file is ever written
 (the plugin does not even import `mkstemp`/`unlink`). `cvlc -vv` logs the running byte count per decoded
 segment (`upa demux debug: segment N decoded natively: X bytes read ...`). The old temp-WAV bridge
-(`../ffmpeg/compat/upa_ext_shim.c`) is only needed against a pre-v0.2 library: `make UPA_SHIM=../ffmpeg/compat/upa_ext_shim.c`.
+(`../ffmpeg/compat/upa_ext_shim.c`) is only needed against an older library without `UPA_STREAMING_ABI`: `make UPA_SHIM=../ffmpeg/compat/upa_ext_shim.c`.
 
 ### macOS
 

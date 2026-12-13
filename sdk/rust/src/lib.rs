@@ -5,7 +5,7 @@
 //!
 //! * [`UpaStream`] opens any [`RangeSource`] (file, memory, HTTP Range client), reads the header and the
 //!   front-loaded byte-offset index once, and then decodes **one 1-second segment at a time**, fetching
-//!   **only the byte ranges of the branches you selected** ([`Selection::Root`] reads ~19% of a typical file).
+//!   **only the byte ranges of the branches you selected** ([`Selection::Root`] reads ~18–31% of a file, depending on channel count and inter-channel correlation).
 //! * [`spatial::Scene`] parses the Level 3 object metadata (azimuth / elevation / distance / gain series).
 //! * [`rt::SpscRing`] is a wait-free single-producer/single-consumer f32 ring for audio callbacks and
 //!   [`rt::Player`] runs decoding on a background thread so the audio thread never allocates or blocks.

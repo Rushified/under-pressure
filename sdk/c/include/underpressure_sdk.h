@@ -1,5 +1,5 @@
 /*
- * Under Pressure SDK - C API (libunderpressure_sdk), v0.2.0.  Apache-2.0.
+ * Under Pressure SDK - C API (libunderpressure_sdk), v1.2.1.  Apache-2.0.
  *
  *   #include <underpressure_sdk.h>      link: -lunderpressure_sdk -lpthread -ldl -lm   (or pkg-config / CMake target)
  *
@@ -34,7 +34,7 @@ extern "C" {
 #define UPA_STORE_REL(p, v) atomic_store_explicit(&(p), (v), memory_order_release)
 #endif
 
-#define UPA_SDK_VERSION "0.2.0"
+#define UPA_SDK_VERSION "1.2.1"
 #define UPA_SEL_ROOT (-1) /* channel selector for the Level 1 stereo root (2 output channels: L, R) */
 
 const char *upa_sdk_version(void);

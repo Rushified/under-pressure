@@ -41,7 +41,7 @@ unsafe fn sel(ch: *const i32, n: u32) -> Result<Selection, String> {
     Ok(Selection::Raw(std::slice::from_raw_parts(ch, n as usize).to_vec()))
 }
 
-#[no_mangle] pub extern "C" fn upa_sdk_version() -> *const c_char { b"0.2.0\0".as_ptr() as *const c_char }
+#[no_mangle] pub extern "C" fn upa_sdk_version() -> *const c_char { b"1.2.1\0".as_ptr() as *const c_char }
 #[no_mangle] pub extern "C" fn upa_stream_last_error() -> *const c_char { LAST.with(|l| l.borrow().as_ptr()) }
 #[no_mangle] pub unsafe extern "C" fn upa_stream_open(path: *const c_char) -> *mut UpaStream {
     if path.is_null() { set_err("null path"); return std::ptr::null_mut(); }

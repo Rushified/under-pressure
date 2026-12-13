@@ -13,8 +13,8 @@ Target: FFmpeg 7.1 API (`FFInputFormat`, `FFCodec`, `AVChannelLayout`).
 | `libavformat/upadec.c` | `.upa` demuxer (`ff_upa_demuxer`): probe, header + tree-index parser (no library needed), segment packets, segment seek, AVOptions |
 | `libavcodec/libunderpressuredec.c` | `libunderpressure` decoder wrapper (`ff_libunderpressure_decoder`), `AV_CODEC_ID_UNDERPRESSURE` -> S32 (24-bit, MSB aligned) / FLT, bit-exact |
 | `underpressure.pc.in` | pkg-config template (`Libs.private: -lpthread -ldl -lm` for the Rust staticlib) |
-| `include/underpressure_ext.h` | v0.2 streaming ABI contract (caller-supplied I/O, per-segment decode, UPK1 packet decoder) - now implemented natively by libunderpressure and declared in `underpressure.h`; kept for compatibility |
-| `compat/upa_ext_shim.c` | **Legacy only** (pre-v0.2 libraries): temp-WAV bridge for the reader half; not built by default (`UPA_SHIM=1 test/run_tests.sh`) |
+| `include/underpressure_ext.h` | Streaming ABI contract (`UPA_EXT_API_VERSION 1`; caller-supplied I/O, per-segment decode, UPK1 packet decoder) - now implemented natively by libunderpressure and declared in `underpressure.h`; kept for compatibility |
+| `compat/upa_ext_shim.c` | **Legacy only** (older libraries without `UPA_STREAMING_ABI`): temp-WAV bridge for the reader half; not built by default (`UPA_SHIM=1 test/run_tests.sh`) |
 | `ffmpeg-integration.patch`, `PATCH_NOTES.md` | Exact wiring diffs (configure, Makefiles, allformats/allcodecs, codec_id.h, codec_desc.c) |
 | `test/` | `test_abi_bridge.c`, `run_tests.sh`, `pktcheck.py` (independent UPK1 re-implementation), `cmp.py`, `fuzz.py` |
 
@@ -23,7 +23,7 @@ Target: FFmpeg 7.1 API (`FFInputFormat`, `FFCodec`, `AVChannelLayout`).
 ```sh
 ffprobe song.upa                                   # 11 channels, 96 kHz, 24-bit, presets/branches in stream tags
 ffmpeg -i song.upa -c copy out.wav                 # bit-exact multichannel
-ffmpeg -upa_mode stereo_root -i song.upa out.flac  # Level 1 root only: reads ~20 % of the file (phone/car)
+ffmpeg -upa_mode stereo_root -i song.upa out.flac  # Level 1 root only: reads ~18-31 % of the file (phone/car)
 ffmpeg -upa_preset bed -i orbit.upa out.wav        # preset stored in the file (7.1 bed => 8 ch, 7.1 layout)
 ffmpeg -upa_channels 0,1,4-7 -i song.upa out.wav   # explicit channel list ("root" = stereo root)
 ffmpeg -ss 5 -i song.upa ...                       # segment (1 s) granular seek
@@ -50,8 +50,8 @@ Branches included = the selected ones plus the root when `root_pred` and any cha
 ## Build and test
 
 ```sh
-# 1. library + pkg-config (libunderpressure with the native v0.2 streaming ABI: cargo build --release)
-sed -e "s|@prefix@|/usr/local|" -e "s|@VERSION@|0.2.0|" underpressure.pc.in > /usr/local/lib/pkgconfig/underpressure.pc
+# 1. library + pkg-config (libunderpressure 1.2.1 with the native streaming ABI: cargo build --release)
+sed -e "s|@prefix@|/usr/local|" -e "s|@VERSION@|1.2.1|" underpressure.pc.in > /usr/local/lib/pkgconfig/underpressure.pc
 # 2. FFmpeg
 cd ffmpeg-7.1 && patch -p1 < ../ffmpeg-integration.patch
 ./configure --enable-libunderpressure --pkg-config-flags=--static && make -j
@@ -60,12 +60,12 @@ FFSRC=/path/to/ffmpeg-7.1 integrations/ffmpeg/test/run_tests.sh
 ```
 
 ## ABI status
-libunderpressure (branch `v1.1-tuning`) exports the whole v0.2 streaming ABI natively from `src/ffi.rs` / `include/underpressure.h`:
+libunderpressure 1.2.1 exports the whole streaming ABI (`UPA_STREAMING_ABI 1`) natively from `src/ffi.rs` / `include/underpressure.h`:
 `upa_open_io`, `upa_segment_count`, `upa_segment_samples`, `upa_decode_segment`, `upa_bytes_read` and the UPK1 packet decoder
 `upa_dec_open/close/sample_rate/format/packet_info/decode`. Both demuxer modes therefore run natively: `pcm` mode reads the header + index
 through `AVIOContext` on open and then only the selected branches of each segment; `packet` mode feeds UPK1 packets to the
-`libunderpressure` decoder, which verifies the same checksums and predictor chain (bit-exact, incl. v1.1 stateful mode 8).
-No temp WAV, no shim. `compat/upa_ext_shim.c` is kept only for building against a pre-v0.2 library.
+`libunderpressure` decoder, which verifies the same checksums and predictor chain (bit-exact, incl. profile 0x02 stateful mode 8).
+No temp WAV, no shim. `compat/upa_ext_shim.c` is kept only for building against an older library without `UPA_STREAMING_ABI`.
 
 ## Verification performed (Dec 12, 2026, box: Debian 13, gcc 14, FFmpeg 7.1 source + 7.1.6 system libs)
 * Patch applies to pristine 7.1; `./configure --enable-libunderpressure` detects the library through pkg-config; full make: **no warnings from upadec.c / libunderpressuredec.c**.
@@ -75,17 +75,17 @@ No temp WAV, no shim. `compat/upa_ext_shim.c` is kept only for building against 
 
 ## Upstreaming checklist
 1. **Freeze the bitstream**: container v1 + profiles 0x01/0x02 documented in a spec (`doc/` + RFC-style text); version fields reserved.
-2. **Finish ABI v0.2** (`underpressure_ext.h`), tag `libunderpressure 0.2.0`, install `underpressure.pc`, ship distro packages (Debian/Homebrew/vcpkg) - FFmpeg only accepts external libs people can install.
+2. **Ship the streaming ABI** (`underpressure_ext.h`, native since libunderpressure 1.2.1), tag a `libunderpressure` release, install `underpressure.pc`, ship distro packages (Debian/Homebrew/vcpkg) - FFmpeg only accepts external libs people can install.
 3. **Decide demuxer default**: `upa_dec_*` is now native, so `upa_output` can flip to `packet`; drop the pcm path (and the library dependency from the demuxer) before upstream review.
 4. **Native decoder (long term)**: a pure-C `libavcodec/upa.c` (LPC + rANS) is what FFmpeg prefers over a wrapper (like flac/alac/wavpack/qoa); the wrapper gets us in sooner. A C reference decoder is ~1 kLoC given the Rust one.
-5. **FATE** (`tests/fate/audio.mak`): add `fate-upa-stereo-root`, `fate-upa-multichannel`, `fate-upa-seek`, `fate-upa-pair-root`, `fate-upa-float32` with `-f framecrc`/`-f md5` refs. Test vectors (< 100 KB each, CC0/original): 2-ch int24 downmix root, 8-ch pair-root, 12-ch + spatial leaves, float32, silent frames, last short segment, 1 ms and 20 ms frames, v1.0 and v1.1 profiles. Add a corrupt-checksum vector expecting `AVERROR_INVALIDDATA`.
+5. **FATE** (`tests/fate/audio.mak`): add `fate-upa-stereo-root`, `fate-upa-multichannel`, `fate-upa-seek`, `fate-upa-pair-root`, `fate-upa-float32` with `-f framecrc`/`-f md5` refs. Test vectors (< 100 KB each, CC0/original): 2-ch int24 downmix root, 8-ch pair-root, 12-ch + spatial leaves, float32, silent frames, last short segment, 1 ms and 20 ms frames, profiles 0x01 and 0x02. Add a corrupt-checksum vector expecting `AVERROR_INVALIDDATA`.
 6. **Fuzzing**: libFuzzer harness over `upa_read_header`+`upa_read_packet` (both modes) with ASan/UBSan, then enroll in **OSS-Fuzz** (FFmpeg already is; `tools/target_dem_fuzzer` covers new demuxers automatically once registered - confirm with `tools/target_dem_fuzzer` + `tools/target_dec_fuzzer -codec underpressure`).
 7. Small review items: `libavcodec/version.h` minor bump + `doc/APIchanges`, `Changelog`, `doc/general_contents.texi`, `doc/demuxers.texi`; `git send-email` series split: (1) codec ID/desc, (2) demuxer, (3) decoder wrapper + configure, (4) FATE.
 8. Post to ffmpeg-devel with spec link, benchmarks (28.70 % vs FLAC 28.76 % on 24/96, selective-read numbers), license (Apache-2.0 lib, LGPL wrapper).
 
 ## How this unlocks other players
 * **VLC** (step 2): contrib/avcodec + avformat modules pick up `.upa` automatically when VLC ships an FFmpeg with the demuxer/decoder; a native VLC plugin can reuse `upadec.c` logic (UPK1) and call `upa_decode_segment` with a `stream_t` read callback (`UpaIO`).
-* **mpv, Kodi, Plex/Jellyfin transcoders, Audacity (FFmpeg import), HandBrake, ffmpeg-based DAW importers**: no work beyond the FFmpeg release; selective read means `-upa_mode stereo_root` saves ~80 % I/O for phones and cars.
+* **mpv, Kodi, Plex/Jellyfin transcoders, Audacity (FFmpeg import), HandBrake, ffmpeg-based DAW importers**: no work beyond the FFmpeg release; selective read means `-upa_mode stereo_root` saves ~69-82 % I/O for phones and cars.
 * **Chromium / Tesla browser**: only if their FFmpeg build enables the demuxer (Chromium whitelists formats) - keep the WebAssembly player for now.
 
 ## Further ABI suggestions (beyond underpressure_ext.h)

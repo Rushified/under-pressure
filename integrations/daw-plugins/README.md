@@ -17,7 +17,7 @@ integrations/daw-plugins/
 
 ## Engine (`core/upa_daw_engine`)
 - **Threads.** A background reader thread decodes 1-second segments through `libunderpressure_sdk`, reading only the selected branch bytes, into a wait-free SPSC ring sized for at least 1 segment. Everything the audio thread calls (`process`, `seek`, `set_mode`, `set_gain_db`, `sync_transport`, `objects_at`) takes no locks, allocates nothing, and does no I/O.
-- **Modes.** `UPA_MON_ROOT`: outputs 0/1 = Level 1 root (about 19–31% of the bytes). `UPA_MON_ALL`: every master channel, up to 16.
+- **Modes.** `UPA_MON_ROOT`: outputs 0/1 = Level 1 root (typically ~18–31% of the bytes, depending on channel count and inter-channel correlation). `UPA_MON_ALL`: every master channel, up to 16.
 - **Seeking.** `segment = sample / segment_samples` plus an exact offset. While a seek is pending, host time keeps moving. Once it is serviced, the engine drops exactly the frames the host has passed, so output stays sample-locked to the timeline. Mode switches use the same path.
 - **Gain.** Ramped once per block; 0 dB passes samples through bit-for-bit.
 - **Level 3 objects.** The spatial JSON is parsed at load (a few KB read). `objects_at(t)` returns azimuth, elevation, distance, and gain for up to 16 objects.

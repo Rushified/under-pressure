@@ -33,7 +33,7 @@ static const char *const k_features[] = { CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_P
     CLAP_PLUGIN_FEATURE_STEREO, CLAP_PLUGIN_FEATURE_SURROUND, NULL };
 static const clap_plugin_descriptor_t k_desc = {
     CLAP_VERSION_INIT, "com.underpressure.player", "Under Pressure Player", "Under Pressure", "https://github.com/Rushified/under-pressure",
-    "", "", "0.2.0", "Lossless .upa playback: Level 1 stereo root or full multichannel bed, host-synced, Level 3 object parameters", k_features };
+    "", "", "1.2.1", "Lossless .upa playback: Level 1 stereo root or full multichannel bed, host-synced, Level 3 object parameters", k_features };
 
 static Plug *P(const clap_plugin_t *p) { return (Plug *)p->plugin_data; }
 static void apply_settings(Plug *p) { upa_daw_set_gain_db(p->eng, (float)p->gain_db); upa_daw_set_mode(p->eng, (UpaMonitorMode)p->mode); }

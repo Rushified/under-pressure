@@ -33,7 +33,7 @@ static void sleep_until(uint64_t ns) { struct timespec t = { (time_t)(ns / 10000
 /* ---- host ---- */
 static const void *h_ext(const clap_host_t *h, const char *id) { (void)h; (void)id; return NULL; }
 static void h_noop(const clap_host_t *h) { (void)h; }
-static const clap_host_t k_host = { CLAP_VERSION_INIT, NULL, "upa-clap-host-test", "Under Pressure", "", "0.2.0", h_ext, h_noop, h_noop, h_noop };
+static const clap_host_t k_host = { CLAP_VERSION_INIT, NULL, "upa-clap-host-test", "Under Pressure", "", "1.2.1", h_ext, h_noop, h_noop, h_noop };
 
 typedef struct { clap_event_param_value_t ev[4]; uint32_t n; } InEv;
 static uint32_t in_size(const clap_input_events_t *l) { return ((const InEv *)l->ctx)->n; }

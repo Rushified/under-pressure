@@ -21,7 +21,7 @@ impl std::error::Error for UpaError {}
 impl From<std::io::Error> for UpaError { fn from(e: std::io::Error) -> Self { UpaError(format!("io: {}", e)) } }
 pub type Result<T> = std::result::Result<T, UpaError>;
 pub fn err<T>(m: impl Into<String>) -> Result<T> { Err(UpaError(m.into())) }
-pub const VERSION: &str = "1.1.0";
+pub const VERSION: &str = "1.2.1";
 pub const PROFILE_LPC_RANS: u8 = 0x01;
 /// v1.1 bitstream: adds frame modes 3 (packed LPC coefs) and 4 (packed coefs + adaptive-scale rANS). v1.1 decoders read both profiles.
 pub const PROFILE_LPC_RANS_V11: u8 = 0x02;

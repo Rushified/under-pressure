@@ -1,9 +1,9 @@
 # Under Pressure C SDK.  Builds libunderpressure_sdk with cargo and exposes the imported target UnderPressure::underpressure.
 #   cmake -S sdk/c -B sdk/c/cmake-build -DCMAKE_BUILD_TYPE=Release && cmake --build sdk/c/cmake-build && cmake --install sdk/c/cmake-build --prefix /usr/local
-# Consumers:   find_package(UnderPressure 0.2 REQUIRED)   target_link_libraries(app PRIVATE UnderPressure::underpressure)
+# Consumers:   find_package(UnderPressure 1.2 REQUIRED)   target_link_libraries(app PRIVATE UnderPressure::underpressure)
 # or in-tree:  add_subdirectory(path/to/sdk/c)          (same target name)
 cmake_minimum_required(VERSION 3.16)
-project(UnderPressureSDK VERSION 0.2.0 LANGUAGES C)
+project(UnderPressureSDK VERSION 1.2.1 LANGUAGES C)
 
 option(UPA_SDK_BUILD_EXAMPLES "Build the C examples" ON)
 set(UPA_SDK_PREBUILT_LIB "" CACHE FILEPATH "Use an already built libunderpressure_sdk.a instead of running cargo")

@@ -1,0 +1,140 @@
+# Continuous integration for libunderpressure (codec + CLI + WASM), the Rust/C SDKs and the CLAP plugin.
+# FFmpeg and VLC integration suites need full third-party source trees and run locally
+# (integrations/ffmpeg/test/run_tests.sh, integrations/vlc/test/run_tests.sh).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux-codec-and-wasm:
+    name: Linux · codec, C ABI, WASM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            wasm -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build library + CLI
+        run: cargo build --release --locked
+      - name: cargo test --release
+        run: cargo test --release --locked
+      - name: C ABI test (ctest/test.c)
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Iinclude ctest/test.c target/release/libunderpressure.a \
+            -lpthread -ldl -lm -o ctest/test_c
+          ./ctest/test_c
+      - name: Build WASM (SIMD128 + baseline)
+        working-directory: wasm
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/underpressure_wasm.wasm "$RUNNER_TEMP/underpressure-simd.wasm"
+          RUSTFLAGS="-C target-feature=-simd128" cargo build --release --locked --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/underpressure_wasm.wasm "$RUNNER_TEMP/underpressure.wasm"
+          ls -l "$RUNNER_TEMP"/*.wasm
+      - name: WASM bit-exact decode in Node (fresh builds + committed docs/ builds)
+        working-directory: wasm
+        run: |
+          node test_node.js "$RUNNER_TEMP/underpressure-simd.wasm" > /dev/null
+          node test_node.js "$RUNNER_TEMP/underpressure.wasm" > /dev/null
+          node test_node.js ../docs/underpressure-simd.wasm | tail -n 1
+          node test_node.js ../docs/underpressure.wasm | tail -n 1
+
+  linux-sdk-and-cmake:
+    name: Linux · Rust/C SDK, CMake, pkg-config
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            sdk -> target
+      - name: Build reference CLI (used by the C SDK bit-exact test)
+        run: cargo build --release --locked
+      - name: Rust SDK + C ABI crate tests
+        working-directory: sdk
+        run: cargo test --release --locked --workspace
+      - name: CMake configure / build / install (sdk/c)
+        run: |
+          cmake -S sdk/c -B "$RUNNER_TEMP/cmake-build" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/stage" -DCMAKE_C_FLAGS="-Wall -Wextra -Werror"
+          cmake --build "$RUNNER_TEMP/cmake-build" --parallel
+          cmake --install "$RUNNER_TEMP/cmake-build"
+      - name: pkg-config check
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/stage/lib/pkgconfig
+        run: |
+          pkg-config --cflags --libs underpressure
+          test "$(pkg-config --modversion underpressure)" = "1.2.1"
+          printf '#include <underpressure_sdk.h>\n#include <stdio.h>\nint main(void){puts(upa_sdk_version());return 0;}\n' > "$RUNNER_TEMP/pc.c"
+          cc -std=c11 -Wall -Werror "$RUNNER_TEMP/pc.c" -o "$RUNNER_TEMP/pc" \
+            $(pkg-config --cflags --libs --static underpressure)
+          test "$("$RUNNER_TEMP/pc")" = "1.2.1"
+      - name: C SDK examples + bit-exact test (make test)
+        run: make -C sdk/c test CFLAGS="-O2 -std=c11 -Wall -Wextra -Wpedantic -Werror"
+
+  linux-clap-plugin:
+    name: Linux · CLAP plugin + host harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk -> target
+      - name: Build CLAP plugin + harness (0 warnings)
+        run: make -C integrations/daw-plugins CFLAGS="-O2 -Werror"
+      - name: CLAP host harness
+        run: make -C integrations/daw-plugins test CFLAGS="-O2 -Werror"
+
+  macos-build-check:
+    name: macOS · build check
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            sdk -> target
+      - name: Build library + CLI
+        run: cargo build --release --locked
+      - name: Build SDK workspace
+        working-directory: sdk
+        run: cargo build --release --locked --workspace
+      - name: CMake configure / build (sdk/c)
+        run: |
+          cmake -S sdk/c -B "$RUNNER_TEMP/cmake-build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/cmake-build" --parallel
+      - name: Smoke-run a C SDK example
+        run: |
+          "$RUNNER_TEMP/cmake-build/inspect_spatial" docs/samples/spatial_orbit_demo.upa 3.0

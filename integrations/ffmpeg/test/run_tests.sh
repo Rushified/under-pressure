@@ -18,7 +18,7 @@ FAILS=0; ok() { echo "PASS $*"; }; bad() { echo "FAIL $*"; FAILS=$((FAILS+1)); }
 rm -rf "$P" "$T"; mkdir -p "$P/include" "$P/lib/pkgconfig" "$T"
 cp "$UPA_LIB/include/underpressure.h" "$HERE/include/underpressure_ext.h" "$P/include/"
 cp "$UPA_LIB/target/release/libunderpressure.a" "$P/lib/"
-sed -e "s|@prefix@|$P|" -e "s|@VERSION@|0.2.0|" "$HERE/underpressure.pc.in" > "$P/lib/pkgconfig/underpressure.pc"
+sed -e "s|@prefix@|$P|" -e "s|@VERSION@|1.2.1|" "$HERE/underpressure.pc.in" > "$P/lib/pkgconfig/underpressure.pc"
 SHIMDEF=
 if [ -n "$UPA_SHIM" ]; then
   gcc -std=gnu99 -O2 -Wall -Wextra -Werror -I"$P/include" -c "$HERE/compat/upa_ext_shim.c" -o "$T/shim.o"
