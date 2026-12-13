@@ -337,7 +337,23 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
 pub enum Sel { Root, Ch(u16) }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Chan { I(Vec<i64>), F(Vec<u32>) }
-enum Task { Root(Option<(Chan, Chan)>), Br(Chan) }
+enum Task { Root(Option<(Chan, Chan)>), Half, Br(Chan) }
+/// v1.2.1 split root: per-frame hand-off of a stereo root's substream B, decoded by a helper task concurrently with
+/// substream A (the two are independent chains with their own Ctx). The root task takes each frame's B and combines.
+struct HalfChain { st: std::sync::Mutex<(Vec<Option<Vec<i64>>>, usize, bool)>, cv: std::sync::Condvar }
+impl HalfChain {
+    fn new(nfr: usize) -> Self { HalfChain { st: std::sync::Mutex::new(((0..nfr).map(|_| None).collect(), 0, false)), cv: std::sync::Condvar::new() } }
+    fn publish(&self, fi: usize, b: Vec<i64>) { let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); if fi < g.0.len() { g.0[fi] = Some(b); } g.1 = g.1.max(fi + 1); drop(g); self.cv.notify_all(); }
+    fn fail(&self) { let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); g.2 = true; drop(g); self.cv.notify_all(); }
+    fn take(&self, fi: usize) -> Result<Vec<i64>> {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if fi >= g.0.len() { return err("root frame index"); }
+        while g.1 <= fi && !g.2 { g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        match g.0[fi].take() { Some(x) => Ok(x), None => err("root substream failed") }
+    }
+}
+struct HalfFail<'a>(&'a HalfChain, bool);
+impl Drop for HalfFail<'_> { fn drop(&mut self) { if !self.1 { self.0.fail(); } } }
 /// Frame-by-frame progress of one segment's root chain, shared with the Level 2 chains it predicts.
 struct RootProgress { frames: Vec<std::sync::OnceLock<(Vec<i64>, Vec<i64>)>>, st: std::sync::Mutex<(usize, bool)>, cv: std::sync::Condvar }
 impl RootProgress {
@@ -471,12 +487,30 @@ impl UpaFile {
             let prog: Vec<RootProgress> = (0..nsg).map(|i| { let pg = RootProgress::new(segs[i].3);
                 if let Some((Chan::I(l), Chan::I(r))) = &hints[i] { if use_rt { for fi in 0..segs[i].3 { let a = fi * fs; let e = (a + fs).min(segs[i].2); pg.publish(fi, l[a..e].to_vec(), r[a..e].to_vec()); } } }
                 pg }).collect();
-            let progr = &prog; let hintsr = &hints;
-            let tasks: Vec<Result<Task>> = par_map(nsg + nsg * chb.len(), threads, |ti| -> Result<Task> {
-                if ti < nsg {
-                    let (si, _, cnt, nfr, ent, blobs) = &segr[ti]; if !need[0] || hintsr[ti].is_some() { return Ok(Task::Root(None)); }
-                    let pg = &progr[ti]; let mut guard = FailOnDrop(pg, false);
+            // v1.2.1 split root: when a batch has fewer tasks than threads (short files, the tail batch, seeks, one-segment
+            // packet decode) a stereo integer root's substream B is decoded by its own helper task (task
+            // 2i, claimed just before root task 2i+1), so the two root chains run concurrently. Helpers never wait, root
+            // tasks only wait on a lower-index helper, so index-order claiming stays deadlock-free. threads = 1 / wasm32
+            // keep the plain sequential root decode (no helper, no hand-off).
+            #[cfg(target_arch = "wasm32")] let split_rt = false;
+            #[cfg(not(target_arch = "wasm32"))] let split_rt = use_rt && threads > 1 && hdr.root_mode != ROOT_MONO && nsg * (1 + chb.len()) < threads;
+            let halves: Vec<HalfChain> = if split_rt { segs.iter().map(|sg| HalfChain::new(sg.3)).collect() } else { vec![] };
+            let nr = if split_rt { 2 * nsg } else { nsg };
+            let progr = &prog; let hintsr = &hints; let halvesr = &halves;
+            let tasks: Vec<Result<Task>> = par_map(nr + nsg * chb.len(), threads, |ti| -> Result<Task> {
+                if ti < nr {
+                    let (ri, helper) = if split_rt { (ti / 2, ti % 2 == 0) } else { (ti, false) };
+                    let (si, _, cnt, nfr, ent, blobs) = &segr[ri]; if !need[0] || hintsr[ri].is_some() { return Ok(if helper { Task::Half } else { Task::Root(None) }); }
+                    // failure guards first: any early error must release the tasks waiting on this root / substream
+                    let pg = &progr[ri]; let mut guard = FailOnDrop(pg, helper);
+                    let mut hg = if helper { Some(HalfFail(&halvesr[ri], false)) } else { None };
                     let blob = blobs[0].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("root frame count"); }
+                    if helper {
+                        let hc = &halvesr[ri]; let mut cb = frame::Ctx::default();
+                        for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs);
+                            let (_, _, fb) = frame::split_root(d)?; hc.publish(fi, frame::decode_int_frame_ctx(fb, n, None, &mut cb)?); }
+                        if let Some(h) = hg.as_mut() { h.1 = true; } return Ok(Task::Half);
+                    }
                     let mut hs = vec![]; let (mut ca, mut cb) = (frame::Ctx::default(), frame::Ctx::default());
                     let (mut l, mut r) = if flt { (Chan::F(Vec::with_capacity(*cnt)), Chan::F(Vec::with_capacity(*cnt))) } else { (Chan::I(Vec::with_capacity(*cnt)), Chan::I(Vec::with_capacity(*cnt))) };
                     for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs);
@@ -486,12 +520,13 @@ impl UpaFile {
                             _ => unreachable!() } continue; }
                         match (&mut l, &mut r) {
                             (Chan::F(l), Chan::F(r)) => { let (a, b) = frame::decode_root_float(d, n)?; hs.push(h_f(h_f(H0, &a), &b)); l.extend(a); r.extend(b); }
-                            (Chan::I(l), Chan::I(r)) => { let (a, b) = frame::decode_root_int_ctx(d, n, &mut ca, &mut cb)?; hs.push(h_i(h_i(H0, &a), &b)); l.extend_from_slice(&a); r.extend_from_slice(&b); if use_rt { pg.publish(fi, a, b); } }
+                            (Chan::I(l), Chan::I(r)) => { let (a, b) = if split_rt { let (mode, fa, _) = frame::split_root(d)?; let a = frame::decode_int_frame_ctx(fa, n, None, &mut ca)?;
+                                frame::combine_root(mode, a, halvesr[ri].take(fi)?, n)? } else { frame::decode_root_int_ctx(d, n, &mut ca, &mut cb)? }; hs.push(h_i(h_i(H0, &a), &b)); l.extend_from_slice(&a); r.extend_from_slice(&b); if use_rt { pg.publish(fi, a, b); } }
                             _ => unreachable!() } }
                     if fold(&hs) != ent[0].1 { return err(format!("checksum mismatch: segment {} root", si)); }
                     guard.1 = true; return Ok(Task::Root(Some((l, r))));
                 }
-                let k = ti - nsg; let (i, bi) = (k % nsg, k / nsg); let (si, _, cnt, nfr, ent, blobs) = &segr[i]; let b = chbr[bi];
+                let k = ti - nr; let (i, bi) = (k % nsg, k / nsg); let (si, _, cnt, nfr, ent, blobs) = &segr[i]; let b = chbr[bi];
                 let blob = blobs[b].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("frame count"); }
                 let mut ctx = frame::Ctx::default(); let mut hs = vec![];
                 let mut acc = if flt { Chan::F(Vec::with_capacity(*cnt)) } else { Chan::I(Vec::with_capacity(*cnt)) };
@@ -506,7 +541,7 @@ impl UpaFile {
                 Ok(Task::Br(acc))
             });
             let mut roots: Vec<Option<(Chan, Chan)>> = Vec::with_capacity(nsg); let mut dec: Vec<Option<Chan>> = Vec::with_capacity(nsg * chb.len());
-            for (ti, t) in tasks.into_iter().enumerate() { match t? { Task::Root(x) => roots.push(if ti < nsg && hints[ti].is_some() { hints[ti].take() } else { x }), Task::Br(c) => dec.push(Some(c)) } }
+            for t in tasks { match t? { Task::Root(x) => { let ri = roots.len(); roots.push(if hints[ri].is_some() { hints[ri].take() } else { x }) }, Task::Half => {}, Task::Br(c) => dec.push(Some(c)) } }
             for (i, (si, st, cnt, _, ent, blobs)) in segs.iter().enumerate() {
             let (s, st, cnt) = (*si, *st, *cnt);
             let root = &roots[i];

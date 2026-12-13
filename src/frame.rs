@@ -567,6 +567,14 @@ pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: us
 pub fn decode_root_int_ctx(d: &[u8], n: usize, ca: &mut Ctx, cb: &mut Ctx) -> Result<(Vec<i64>, Vec<i64>)> {
     let (mode, fa, fb) = unpack2(d)?;
     let a = decode_int_frame_ctx(fa, n, None, ca)?; let b = decode_int_frame_ctx(fb, n, None, cb)?;
+    combine_root(mode, a, b, n)
+}
+/// Split a Level 1 stereo root frame into (mode, substream A, substream B). The two substreams are independent
+/// chains (separate Ctx), so a multi-threaded decoder may decode them concurrently and then call combine_root().
+pub fn split_root(d: &[u8]) -> Result<(u8, &[u8], &[u8])> { unpack2(d) }
+/// Turn decoded root substreams (A, B) back into (L, R) for the frame's stereo mode.
+pub fn combine_root(mode: u8, a: Vec<i64>, b: Vec<i64>, n: usize) -> Result<(Vec<i64>, Vec<i64>)> {
+    if a.len() != n || b.len() != n { return err("root substream length"); }
     Ok(match mode {
         0 => (a, b),
         1 => { let r = (0..n).map(|i| a[i].wrapping_sub(b[i])).collect(); (a, r) }
