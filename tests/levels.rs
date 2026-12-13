@@ -49,9 +49,11 @@ fn levels_roundtrip_bitexact_and_respect_preset_ceiling() {
         o.lms_presets = None; // level ceiling (ignores UPA_ST_PRESETS only if unset)
         let st = encode_file(&w, &p, &o).unwrap();
         assert_eq!(decode_all(&p, nch), data, "{} must be bit-exact", l.name());
-        let ceil = o.int_lms_presets().into_iter().max().unwrap() as usize;
+        // R5: material plans may add presets above the level ceiling (12 / 15); the ceiling is the max over the level's plans
+        let ceil = [16u16, 24].iter().flat_map(|&b| o.plans(b, false, nch, None)).flat_map(|p| p.lms_presets.clone().unwrap_or_default()).max().unwrap() as usize;
+        let ceil = ceil.min(8);
         let used: u64 = st.lms_preset_frames.iter().sum(); assert!(used > 0, "{}: mode-8 frames expected", l.name());
-        for p in ceil + 1..9 { assert_eq!(st.lms_preset_frames[p], 0, "{}: preset {} above ceiling {}", l.name(), p, ceil); }
+        for p in ceil + 1..9 { if ceil >= 8 { break; } assert_eq!(st.lms_preset_frames[p], 0, "{}: preset {} above ceiling {}", l.name(), p, ceil); }
         eprintln!("level {:7} bytes={} presets={:?}", l.name(), st.bytes, st.lms_preset_frames);
         sizes.push(st.bytes);
     }
