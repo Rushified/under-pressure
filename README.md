@@ -118,3 +118,22 @@ Frame mode 7 replaces mode 6 in the encoder: the same cascaded sign-sign LMS, re
 | WASM L1+L2 decode, 9.5 s clip, max | 4,869 ms (2.0x RT) | **1,804 ms (5.3x RT)** |
 
 The wasm module is built with `+simd128` (`wasm/.cargo/config.toml`). Without SIMD the 1024-tap preset decodes slower than real time (7.9 s for the 9.5 s clip).
+
+### v1.1 third pass: segment-level stateful frames (modes 8 and 9)
+
+Frame mode 8 carries state across the frames of one (branch, 1 s segment) chain and resets at every segment boundary, so 1 s seeking and Level 2 branch independence are unchanged:
+
+- **Continuous SIMD sign-LMS**: one cascade preset per chain; weights and history continue frame to frame (no 20 ms cold start). Frame-by-frame decode is bit-identical to one pass over the segment (`tests/lms_simd.rs`).
+- **Warm LPC history** (last 32 samples, root-prediction aware) and an optional 1-bit **LPC coefficient reuse**.
+- **rANS table reuse** (1 flag bit) and a carried **adaptive-scale accumulator** (no per-frame mean).
+- The Level 1 root picks one stereo mode per segment; each substream is a mode-8 chain.
+- Float mode 9: one exponent per (branch, segment) so the integer part is continuous and coded as a mode-8 chain (short LMS cascades only).
+- Decoders process chains in order and batch several segments to keep all threads busy. Every older mode (v1.0, modes 2-7) still decodes. Encoder switches: `UPA_NO_STATEFUL=1`, `UPA_NO_FLOAT_CHAIN=1`, `UPA_ST_PRESETS=1,2,...`.
+
+| 11-ch 24/96 master (8 threads) | 5a4903e | this pass |
+|---|---|---|
+| default 20 ms size | 178,036,302 B (29.50%) | **160,017,229 B (26.51%)** |
+| `--level max` size | 162,110,411 B (26.86%) | **158,276,756 B (26.23%)** |
+| default encode / decode | 24.6 s / 4.0 s | 25.7 s / 6.0 s |
+| `--level max` encode / decode | 25.3 s / 6.0 s | 25.1 s / 6.5 s |
+

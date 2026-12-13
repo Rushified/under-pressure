@@ -149,3 +149,77 @@ pub fn adapt_restore(syms: &[u8], r: u32, k: u32, a0: u64, br: &mut BitReader, o
         let u = (v << s) | br.get(s)?; out.push(u); a = a.wrapping_add((((u.min(1 << 40) << 4) as i64).wrapping_sub(a as i64) >> r) as u64); }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// v1.1 frame mode 8 helpers: explicit tables (so a frame can reuse the previous frame's table) and a raw carried
+// adaptive-scale state (the A accumulator continues across frames of one segment instead of restarting at a mean).
+// ---------------------------------------------------------------------------------------------------------------
+pub fn qtable(vs: &[u64]) -> (usize, Vec<u8>, [u64; NSYM]) {
+    let mut cnt = [0u64; NSYM]; for &v in vs { cnt[split(v).0] += 1; }
+    let lo = (0..NSYM).find(|&s| cnt[s] > 0).unwrap_or(0); let hi = (0..NSYM).rev().find(|&s| cnt[s] > 0).unwrap_or(0);
+    let maxc = (*cnt.iter().max().unwrap()).max(1);
+    (lo, (lo..=hi).map(|s| qcode(cnt[s], maxc)).collect(), cnt)
+}
+pub fn freqs(lo: usize, qs: &[u8]) -> Vec<u32> { normalize(qs, lo) }
+pub fn table_bytes(qs: &[u8]) -> usize { 2 + (qs.len() + 1) / 2 }
+/// Ideal bits to code counts `cnt` with table `f` (None if a used symbol has zero frequency).
+pub fn table_cost(cnt: &[u64; NSYM], f: &[u32]) -> Option<f64> {
+    let mut b = 0f64; for s in 0..NSYM { if cnt[s] > 0 { if f[s] == 0 { return None; } b += cnt[s] as f64 * (SCALE_BITS as f64 - (f[s] as f64).log2()); } } Some(b)
+}
+pub fn write_table(out: &mut Vec<u8>, lo: usize, qs: &[u8]) {
+    out.push(lo as u8); out.push((lo + qs.len() - 1) as u8);
+    for p in qs.chunks(2) { out.push(p[0] | (p.get(1).copied().unwrap_or(0) << 4)); }
+}
+pub fn read_table(d: &[u8], pos: &mut usize) -> Result<Vec<u32>> {
+    let lo = byte(d, pos)? as usize; let hi = byte(d, pos)? as usize;
+    if hi >= NSYM || lo > hi { return err("bad symbol range"); }
+    let m = hi - lo + 1; let nbq = (m + 1) / 2; if *pos + nbq > d.len() { return err("table eof"); }
+    let qs: Vec<u8> = (0..m).map(|i| { let b = d[*pos + i / 2]; if i % 2 == 0 { b & 15 } else { b >> 4 } }).collect(); *pos += nbq;
+    let f = normalize(&qs, lo); if f.iter().sum::<u32>() != SCALE { return err("bad freq table"); } Ok(f)
+}
+pub fn rans_encode(vs: &[u64], f: &[u32], out: &mut Vec<u8>) {
+    let mut c = [0u32; NSYM]; let mut acc = 0; for s in 0..NSYM { c[s] = acc; acc += f[s]; }
+    let mut buf: Vec<u8> = Vec::with_capacity(vs.len()); let mut x: u32 = RANS_L;
+    for &v in vs.iter().rev() { let s = split(v).0; let fs = f[s]; let xmax = ((RANS_L >> SCALE_BITS) << 8) * fs;
+        while x >= xmax { buf.push(x as u8); x >>= 8; } x = ((x / fs) << SCALE_BITS) + (x % fs) + c[s]; }
+    buf.push((x >> 24) as u8); buf.push((x >> 16) as u8); buf.push((x >> 8) as u8); buf.push(x as u8); buf.reverse();
+    put_uv(out, buf.len() as u64); out.extend_from_slice(&buf);
+}
+pub fn rans_decode(d: &[u8], pos: &mut usize, n: usize, f: &[u32], out: &mut Vec<u8>) -> Result<()> {
+    if f.len() != NSYM { return err("bad freq table"); }
+    let mut c = [0u32; NSYM]; let mut lut = vec![0u8; SCALE as usize]; let mut acc = 0u32;
+    for s in 0..NSYM { c[s] = acc; if acc + f[s] > SCALE { return err("bad freq table"); } for k in acc..acc + f[s] { lut[k as usize] = s as u8; } acc += f[s]; }
+    if acc != SCALE { return err("bad freq table"); }
+    let len = get_uv(d, pos)? as usize; if *pos + len > d.len() || len < 4 { return err("rans eof"); }
+    let r = &d[*pos..*pos + len]; *pos += len;
+    let mut x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]); let mut p = 4;
+    for _ in 0..n { let slot = x & (SCALE - 1); let s = lut[slot as usize] as usize; x = f[s] * (x >> SCALE_BITS) + slot - c[s];
+        while x < RANS_L { let b = *r.get(p).ok_or_else(|| UpaError("rans overrun".into()))?; x = (x << 8) | b as u32; p += 1; } out.push(s as u8); }
+    Ok(())
+}
+#[inline] fn aupd(a: u64, u: u64, rate: u32) -> u64 { a.wrapping_add((((u.min(1 << 40) << 4) as i64).wrapping_sub(a as i64) >> rate) as u64) }
+pub fn adapt_cost_raw(us: &[u64], rate: u32, k: u32, a0: u64) -> f64 {
+    let n = us.len() as f64; let mut cnt = [0u64; NSYM]; let mut rawb = 0u64; let mut a = a0;
+    for &u in us { let s = ashift(a, k); let (sy, nb, _) = split(u >> s); cnt[sy] += 1; rawb += (nb + s) as u64; a = aupd(a, u, rate); }
+    let mut h = 0f64; let mut used = 0; for &c in cnt.iter() { if c > 0 { used += 1; h -= c as f64 * (c as f64 / n).log2(); } }
+    h + rawb as f64 + used as f64 * 4.0
+}
+pub fn adapt_search_raw(us: &[u64], a0: u64) -> (u32, u32) {
+    let mut memo = [[f64::NAN; 8]; 11];
+    let mut f = |r: u32, k: u32| -> f64 { let m = &mut memo[r as usize][k as usize]; if m.is_nan() { *m = adapt_cost_raw(us, r, k, a0); } *m };
+    let mut k0 = 0; let mut bk = f64::MAX; for k in 0..=7 { let c = f(5, k); if c < bk { bk = c; k0 = k; } }
+    let mut r0 = 5; let mut br = bk; for r in 2..=10 { let c = f(r, k0); if c < br { br = c; r0 = r; } }
+    let mut best = (br, r0, k0);
+    for k in k0.saturating_sub(1)..=(k0 + 1).min(7) { for r in r0.saturating_sub(1).max(2)..=(r0 + 1).min(10) { let c = f(r, k); if c < best.0 { best = (c, r, k); } } }
+    (best.1, best.2)
+}
+pub fn adapt_split_raw(us: &[u64], rate: u32, k: u32, a0: u64) -> (Vec<u64>, Vec<u32>, u64) {
+    let mut a = a0; let mut vs = Vec::with_capacity(us.len()); let mut ss = Vec::with_capacity(us.len());
+    for &u in us { let s = ashift(a, k); vs.push(u >> s); ss.push(s); a = aupd(a, u, rate); } (vs, ss, a)
+}
+pub fn adapt_restore_raw(syms: &[u8], r: u32, k: u32, a0: u64, br: &mut BitReader, out: &mut Vec<u64>) -> Result<u64> {
+    let mut a = a0;
+    for &sy in syms { let sy = sy as usize; let ex = br.get(nbits_of(sy))?; let v = join(sy, ex); let s = ashift(a, k);
+        if s > 40 { return err("adapt scale"); } let u = (v << s) | br.get(s)?; out.push(u); a = aupd(a, u, r); }
+    Ok(a)
+}

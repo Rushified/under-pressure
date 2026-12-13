@@ -70,16 +70,30 @@ mod wsimd {
 }
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] stage_loop!(run_wasm, wsimd::dot, wsimd::upd);
 
+/// Dispatch one stage run to the widest exact kernel available.
+fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+    #[cfg(target_arch = "x86_64")] {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) { unsafe { run_avx2(inp, out, taps, sh, mu, undo, w, h, a) }; return; }
+        unsafe { run_sse2(inp, out, taps, sh, mu, undo, w, h, a) }; return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] { unsafe { run_wasm(inp, out, taps, sh, mu, undo, w, h, a) }; return; }
+    #[allow(unreachable_code)] unsafe { run_scalar(inp, out, taps, sh, mu, undo, w, h, a) }
+}
 /// One stage over a whole frame (state reset per frame). inp/out may not alias.
 pub fn stage(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool) {
     let n = inp.len(); let mut w = vec![0i16; taps]; let mut h = vec![0i16; taps + n]; let mut a = vec![0i16; taps + n];
-    #[cfg(target_arch = "x86_64")] {
-        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) { unsafe { run_avx2(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a) }; return; }
-        unsafe { run_sse2(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a) }; return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] { unsafe { run_wasm(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a) }; return; }
-    #[allow(unreachable_code)] unsafe { run_scalar(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a) }
+    run(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a)
+}
+/// v1.1 frame mode 8: carried LMS stage state (weights + the last `taps` saturated inputs) across frames of one segment.
+#[derive(Clone, Debug)]
+pub struct St { pub w: Vec<i16>, pub h: Vec<i16> }
+impl St { pub fn new(taps: usize) -> St { St { w: vec![0; taps], h: vec![0; taps] } } }
+/// Same as `stage` but continues from (and updates) `st`; running frame by frame is bit-identical to one run over the concatenation.
+pub fn stage_st(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, st: &mut St) {
+    let n = inp.len(); let mut h = Vec::with_capacity(taps + n); h.extend_from_slice(&st.h); h.resize(taps + n, 0);
+    let mut a: Vec<i16> = Vec::with_capacity(taps + n); a.extend(st.h.iter().map(|&v| ((v > 0) as i16 - (v < 0) as i16) * mu)); a.resize(taps + n, 0);
+    run(inp, out, taps, sh, mu, undo, &mut st.w, &mut h, &mut a); st.h.copy_from_slice(&h[n..n + taps]);
 }
 /// Scalar reference (used by tests to prove SIMD == scalar).
 pub fn stage_scalar(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool) {

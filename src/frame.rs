@@ -154,6 +154,7 @@ pub fn decode_int_frame(d: &[u8], n: usize, root: Option<[&[i64]; 2]>) -> Result
         Some(5) => decode_xfir(d, n, root),
         Some(6) => { let mut pos = 1; let p = byte(d, &mut pos)?; if p == 0 || p as usize > LMS_PRESETS.len() { return err("bad lms preset"); } Ok(decode_body_x(d, &mut pos, n, root, 2, p as u16)?.0) }
         Some(7) => { let mut pos = 1; let p = byte(d, &mut pos)?; if p == 0 || p as usize > crate::lms::PRESETS7.len() { return err("bad lms7 preset"); } Ok(decode_body_x(d, &mut pos, n, root, 2, 0x100 | p as u16)?.0) }
+        Some(8) => err("stateful frame outside a segment chain"),
         _ => err("bad int frame mode"),
     }
 }
@@ -202,6 +203,7 @@ pub fn decode_float_frame(d: &[u8], n: usize) -> Result<Vec<u32>> {
             }
             Ok(out)
         }
+        Some(9) => err("stateful float frame outside a segment chain"),
         _ => err("bad float frame mode"),
     }
 }
@@ -391,4 +393,206 @@ fn encode_lms(pr: &Pred) -> Option<(Vec<u8>, Vec<u64>)> {
     let q = Pred { sel: pr.sel, cc: pr.cc, co: pr.co.clone(), sh: pr.sh, us: e2.iter().map(|&v| zz(v)).collect() };
     let mut o = vec![7u8, p]; let mut bw = BitWriter::new(); write_pred(&q, &mut o, &mut bw, 2); o.extend(bw.finish());
     Some((o, q.us))
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// v1.1 frame mode 8: stateful continuation frames. State lives only inside one (branch, 1 s segment) chain and is
+// reset at every segment boundary, so random access and Level 2 branch independence are unchanged.
+// Carried: warm LPC history (last 32 samples), LPC coefficient reuse, continuous SIMD sign-LMS weights + history,
+// rANS table reuse and the adaptive-scale accumulator.
+// Layout: [8][flags: b0 reuse coefs, b1 reuse table, b2 carry adapt state, b4-7 LMS preset (0 = none)]
+//         [sel][cc?][order sh w coefs]? [r|k<<4] [mean varint]? [lo hi nibbles]? [rans len][rans][raw bits]
+// Any non-mode-8 frame resets the carried state (history is still updated).
+// ---------------------------------------------------------------------------------------------------------------
+pub const HIST: usize = 32;
+#[derive(Default, Clone, Debug)]
+pub struct Ctx { pub hist: Vec<i64>, pub rh: [Vec<i64>; 2], pub lms: Option<(u8, Vec<crate::lms::St>)>, pub table: Option<Vec<u32>>, pub coefs: Option<(Vec<i32>, u32)>, pub adapt: Option<u64> }
+fn tail(v: &mut Vec<i64>, x: &[i64]) { if x.len() >= HIST { *v = x[x.len() - HIST..].to_vec(); } else { v.extend_from_slice(x); let k = v.len().saturating_sub(HIST); v.drain(..k); } }
+impl Ctx {
+    pub fn reset_state(&mut self) { self.lms = None; self.table = None; self.coefs = None; self.adapt = None; }
+    pub fn push_hist(&mut self, x: &[i64], root: Option<[&[i64]; 2]>) {
+        tail(&mut self.hist, x);
+        match root { Some(r) => { tail(&mut self.rh[0], r[0]); tail(&mut self.rh[1], r[1]); } None => { self.rh[0].clear(); self.rh[1].clear(); } }
+    }
+}
+/// Pre-root-prediction history for the current frame's root selector/gain.
+fn sig_hist(ctx: &Ctx, sel: u8, cc: i64) -> Vec<i64> {
+    if sel == 0 { return ctx.hist.clone(); }
+    let r = &ctx.rh[(sel - 1) as usize]; let l = ctx.hist.len().min(r.len()); let h = &ctx.hist[ctx.hist.len() - l..]; let r = &r[r.len() - l..];
+    (0..l).map(|i| h[i].wrapping_sub(cc.wrapping_mul(r[i]) >> 14)).collect()
+}
+fn residual_w(h: &[i64], x: &[i64], c: &[i32], sh: u32) -> Vec<i64> {
+    let hl = h.len(); let p = c.len(); let mut b = Vec::with_capacity(hl + x.len()); b.extend_from_slice(h); b.extend_from_slice(x);
+    (0..x.len()).map(|i| { let idx = hl + i; let m = p.min(idx); let mut s = 0i64; for j in 0..m { s = s.wrapping_add((c[j] as i64).wrapping_mul(b[idx - 1 - j])); } x[i].wrapping_sub(s >> sh) }).collect()
+}
+fn restore_w(h: &[i64], res: &[i64], c: &[i32], sh: u32) -> Vec<i64> {
+    let hl = h.len(); let p = c.len(); let mut b = Vec::with_capacity(hl + res.len()); b.extend_from_slice(h);
+    for i in 0..res.len() { let idx = hl + i; let m = p.min(idx); let mut s = 0i64; for j in 0..m { s = s.wrapping_add((c[j] as i64).wrapping_mul(b[idx - 1 - j])); } b.push(res[i].wrapping_add(s >> sh)); }
+    b.split_off(hl)
+}
+fn coef_width(co: &[i32]) -> u32 { co.iter().map(|&c| 64 - zz(c as i64).leading_zeros()).max().unwrap_or(0) }
+/// Segment-chain stateful coding (mode 8) on/off; UPA_NO_STATEFUL=1 restores per-frame independent coding.
+pub static STATEFUL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn st_presets() -> &'static Vec<u8> {
+    static P: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    P.get_or_init(|| match std::env::var("UPA_ST_PRESETS") { Ok(s) => s.split(',').filter_map(|t| t.trim().parse().ok()).filter(|&p: &u8| p >= 1 && p as usize <= crate::lms::PRESETS7.len()).collect(),
+        Err(_) => (1..=crate::lms::PRESETS7.len() as u8).collect() })
+}
+/// Encode one (branch, segment) chain of frames. x / root cover the whole segment.
+pub fn encode_chain(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize) -> Vec<Vec<u8>> { encode_chain_p(x, root, fs, window, mo, st_presets()) }
+/// Float integer-part chains: short LMS cascades only (the long ones cost 2x encode / 1.3x decode for <0.05% on noise-like float stems).
+fn float_presets() -> &'static Vec<u8> { static P: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new(); P.get_or_init(|| if std::env::var("UPA_ST_PRESETS").is_ok() { st_presets().clone() } else { vec![1, 2, 3, 5] }) }
+pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = x.len(); let nfr = (n + fs - 1) / fs;
+    let rs = |a: usize, e: usize| root.map(|r| [&r[0][a..e], &r[1][a..e]]);
+    if !STATEFUL.load(Relaxed) || x.iter().all(|&v| v == 0) {
+        return (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_int_frame(&x[a..e], rs(a, e), window, mo) }).collect();
+    }
+    // pass 1: per-frame LPC choice, warm-history residual, coefficient reuse
+    let mut ctx = Ctx::default(); let mut e1: Vec<i64> = Vec::with_capacity(n);
+    let mut meta: Vec<(u8, i64, Option<(Vec<i32>, u32)>)> = Vec::with_capacity(nfr);
+    for k in 0..nfr {
+        let a = k * fs; let e = (a + fs).min(n); let xf = &x[a..e]; let rf = rs(a, e);
+        let pr = choose(xf, rf, window, mo);
+        let sig: Vec<i64> = match (rf, pr.sel) { (Some(r), s) if s > 0 => { let r = r[(s - 1) as usize]; (0..xf.len()).map(|i| xf[i].wrapping_sub(pr.cc.wrapping_mul(r[i]) >> 14)).collect() } _ => xf.to_vec() };
+        let hs = sig_hist(&ctx, pr.sel, pr.cc);
+        let mut res = residual_w(&hs, &sig, &pr.co, pr.sh); let mut own = Some((pr.co.clone(), pr.sh));
+        if let Some((pc, psh)) = &ctx.coefs { let rp = residual_w(&hs, &sig, pc, *psh);
+            if cost_est(&rp) <= cost_est(&res) + pr.co.len() as u64 * coef_width(&pr.co) as u64 + 24 { res = rp; own = None; } }
+        if let Some(o) = &own { ctx.coefs = Some(o.clone()); }
+        meta.push((pr.sel, pr.cc, own)); e1.extend(res); ctx.push_hist(xf, rf);
+    }
+    // pass 2: one continuous LMS cascade over the whole segment (== frame-by-frame with carried state)
+    let mut best: (u64, u8, Vec<i64>) = (cost_est(&e1), 0, Vec::new());
+    let mut memo: Vec<((usize, u32, i16), Vec<i64>)> = Vec::new();
+    for &p in presets {
+        let st = crate::lms::PRESETS7[p as usize - 1];
+        let first = match memo.iter().position(|m| m.0 == st[0]) { Some(i) => i, None => { let mut o = vec![0i64; n]; crate::lms::stage(&e1, &mut o, st[0].0, st[0].1, st[0].2, false); memo.push((st[0], o)); memo.len() - 1 } };
+        let mut t = memo[first].1.clone(); let mut o = vec![0i64; n];
+        for &(k, sh, mu) in &st[1..] { crate::lms::stage(&t, &mut o, k, sh, mu, false); std::mem::swap(&mut t, &mut o); }
+        let c = cost_est(&t); if c < best.0 { best = (c, p, t); }
+    }
+    drop(memo);
+    let preset = best.1; let e2 = if preset == 0 { e1 } else { best.2 };
+    // pass 3: entropy coding with carried adaptive state and table reuse
+    let mut tab: Option<Vec<u32>> = None; let mut ast: Option<u64> = None; let mut out = Vec::with_capacity(nfr);
+    for k in 0..nfr {
+        let a = k * fs; let e = (a + fs).min(n);
+        let us: Vec<u64> = e2[a..e].iter().map(|&v| zz(v)).collect(); if stats_on() { residual_stats(&us); }
+        let (sel, cc, own) = &meta[k];
+        let (a0, carry, mean) = match ast { Some(s) => (s, true, 0), None => { let m = (us.iter().map(|&u| u.min(1 << 40)).sum::<u64>() / us.len().max(1) as u64).min((1 << 40) - 1); (m << 4, false, m) } };
+        let (r, kk) = adapt_search_raw(&us, a0); let (vs, ss, afin) = adapt_split_raw(&us, r, kk, a0);
+        let (lo, qs, cnt) = qtable(&vs); let fo = freqs(lo, &qs);
+        let own_bits = table_cost(&cnt, &fo).unwrap_or(f64::MAX) + 8.0 * table_bytes(&qs) as f64;
+        let reuse_t = tab.as_ref().and_then(|f| table_cost(&cnt, f)).map_or(false, |b| b < own_bits);
+        let flags = (own.is_none() as u8) | ((reuse_t as u8) << 1) | ((carry as u8) << 2) | (preset << 4);
+        let mut o = vec![8u8, flags, *sel]; if *sel > 0 { put_uv(&mut o, zz(*cc)); }
+        if let Some((co, sh)) = own { o.push(co.len() as u8); if !co.is_empty() { o.push(*sh as u8); pack_coefs(&mut o, co); } }
+        o.push((r | (kk << 4)) as u8); if !carry { put_uv(&mut o, mean); }
+        if !reuse_t { write_table(&mut o, lo, &qs); tab = Some(fo); }
+        rans_encode(&vs, tab.as_ref().unwrap(), &mut o);
+        let mut bw = BitWriter::new(); for i in 0..vs.len() { let (_, nb, ex) = split(vs[i]); bw.put(ex, nb); bw.put(us[i] & ((1u64 << ss[i]) - 1), ss[i]); }
+        o.extend(bw.finish()); ast = Some(afin); out.push(o);
+    }
+    out
+}
+fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Result<Vec<i64>> {
+    let mut pos = 1; let fl = byte(d, &mut pos)?; let preset = fl >> 4;
+    if fl & 8 != 0 || preset as usize > crate::lms::PRESETS7.len() { return err("bad stateful flags"); }
+    let sel = byte(d, &mut pos)?; if sel > 2 { return err("bad root selector"); }
+    let cc = if sel > 0 { unzz(get_uv(d, &mut pos)?) } else { 0 };
+    let (co, sh) = if fl & 1 != 0 { ctx.coefs.clone().ok_or_else(|| UpaError("no coefs to reuse".into()))? } else {
+        let order = byte(d, &mut pos)? as usize; if order > 32 { return err("bad order"); }
+        if order == 0 { (vec![], 0) } else { let sh = byte(d, &mut pos)? as u32; if sh > 30 { return err("bad shift"); } (unpack_coefs(d, &mut pos, order)?, sh) } };
+    let p = byte(d, &mut pos)? as u32; let (r, k) = (p & 15, p >> 4); if r == 0 || r > 12 { return err("bad adapt param"); }
+    let a0 = if fl & 4 != 0 { ctx.adapt.ok_or_else(|| UpaError("no adapt state".into()))? } else { let m = get_uv(d, &mut pos)?; if m >= 1 << 40 { return err("bad adapt mean"); } m << 4 };
+    let f = if fl & 2 != 0 { ctx.table.clone().ok_or_else(|| UpaError("no table to reuse".into()))? } else { read_table(d, &mut pos)? };
+    let mut syms = Vec::with_capacity(n); rans_decode(d, &mut pos, n, &f, &mut syms)?;
+    let mut br = BitReader::new(&d[pos..]); let mut us = Vec::with_capacity(n); let afin = adapt_restore_raw(&syms, r, k, a0, &mut br, &mut us)?;
+    ctx.table = Some(f); ctx.adapt = Some(afin); ctx.coefs = Some((co.clone(), sh));
+    let mut t: Vec<i64> = us.into_iter().map(unzz).collect();
+    if preset > 0 {
+        let st = crate::lms::PRESETS7[preset as usize - 1];
+        if ctx.lms.as_ref().map_or(true, |l| l.0 != preset) { ctx.lms = Some((preset, st.iter().map(|s| crate::lms::St::new(s.0)).collect())); }
+        let states = &mut ctx.lms.as_mut().unwrap().1; let mut o = vec![0i64; n];
+        for (i, &(kk, shh, mu)) in st.iter().enumerate().rev() { crate::lms::stage_st(&t, &mut o, kk, shh, mu, true, &mut states[i]); std::mem::swap(&mut t, &mut o); }
+    } else { ctx.lms = None; }
+    let hs = sig_hist(ctx, sel, cc); let sig = restore_w(&hs, &t, &co, sh);
+    let x = if sel > 0 { let rt = root.ok_or_else(|| UpaError("frame needs root".into()))?; let rr = rt[(sel - 1) as usize]; if rr.len() != n { return err("root length"); }
+        (0..n).map(|i| sig[i].wrapping_add(cc.wrapping_mul(rr[i]) >> 14)).collect() } else { sig };
+    ctx.push_hist(&x, root); Ok(x)
+}
+/// Decode one int frame inside a segment chain (any mode; non-mode-8 frames reset carried state).
+pub fn decode_int_frame_ctx(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Result<Vec<i64>> {
+    if d.first() == Some(&8) { return decode_st(d, n, root, ctx); }
+    let x = decode_int_frame(d, n, root)?; ctx.reset_state(); ctx.push_hist(&x, root); Ok(x)
+}
+/// Level 1 stereo root as a segment chain: one stereo mode per segment, each substream a mode-8 chain.
+pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize) -> Vec<Vec<u8>> {
+    let n = l.len(); let nfr = (n + fs - 1) / fs;
+    if !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) { return (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_root_int(&l[a..e], &r[a..e], window, mo) }).collect(); }
+    let s: Vec<i64> = (0..n).map(|i| l[i] - r[i]).collect(); let m: Vec<i64> = (0..n).map(|i| (l[i] + r[i]) >> 1).collect();
+    let mut tot = [0f64; 4];
+    for k in 0..nfr { let a = k * fs; let e = (a + fs).min(n);
+        let (el, er, es, em) = (analyze(&l[a..e], window, mo).est, analyze(&r[a..e], window, mo).est, analyze(&s[a..e], window, mo).est, analyze(&m[a..e], window, mo).est);
+        tot[0] += el + er; tot[1] += el + es; tot[2] += er + es; tot[3] += em + es; }
+    let mut mode = 0u8; for i in 1..4 { if tot[i] < tot[mode as usize] { mode = i as u8; } }
+    let (a, b): (&[i64], &[i64]) = match mode { 0 => (l, r), 1 => (l, &s), 2 => (r, &s), _ => (&m, &s) };
+    let fa = encode_chain(a, None, fs, window, mo); let fb = encode_chain(b, None, fs, window, mo);
+    fa.into_iter().zip(fb).map(|(x, y)| pack2(mode, x, y)).collect()
+}
+pub fn decode_root_int_ctx(d: &[u8], n: usize, ca: &mut Ctx, cb: &mut Ctx) -> Result<(Vec<i64>, Vec<i64>)> {
+    let (mode, fa, fb) = unpack2(d)?;
+    let a = decode_int_frame_ctx(fa, n, None, ca)?; let b = decode_int_frame_ctx(fb, n, None, cb)?;
+    Ok(match mode {
+        0 => (a, b),
+        1 => { let r = (0..n).map(|i| a[i].wrapping_sub(b[i])).collect(); (a, r) }
+        2 => { let l = (0..n).map(|i| a[i].wrapping_add(b[i])).collect(); (l, a) }
+        3 => { let mut l = Vec::with_capacity(n); let mut r = Vec::with_capacity(n);
+               for i in 0..n { let mid = (a[i].wrapping_shl(1)) | (b[i] & 1); l.push(mid.wrapping_add(b[i]) >> 1); r.push(mid.wrapping_sub(b[i]) >> 1); } (l, r) }
+        _ => return err("bad stereo mode"),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v1.1 float frame mode 9: one exponent (emax) per (branch, segment) so the integer-mapped signal is continuous across
+// frames and can use the mode-8 chain (warm LPC, continuous LMS, table/state reuse). Layout:
+// [9][emax][uvarint len][mode-8 (or other int-mode) body of the integer part][raw shifted-out bits + escapes].
+// ---------------------------------------------------------------------------------------------------------------
+pub static FLOAT_CHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize) -> Vec<Vec<u8>> {
+    let n = x.len(); let nfr = (n + fs - 1) / fs;
+    let stateless = || (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_float_frame(&x[a..e], window, mo) }).collect::<Vec<_>>();
+    if !FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed) || !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) || x.iter().all(|&b| b == 0) { return stateless(); }
+    let mut emax = 0u32;
+    for &b in x { let e = (b >> 23) & 0xff; if e == 255 || (e == 0 && (b & 0x7fffff) != 0) { return stateless(); } if e > emax { emax = e; } }
+    if emax == 0 { return stateless(); }
+    let v: Vec<i64> = x.iter().map(|&b| { let e = (b >> 23) & 0xff; if e == 0 { return 0; } let d = emax - e; let m = (b & 0x7fffff) | 0x800000; let i = if d >= 24 { 0 } else { (m >> d) as i64 }; if b >> 31 == 1 { -i } else { i } }).collect();
+    let bodies = encode_chain_p(&v, None, fs, window, mo, float_presets());
+    let out: Vec<Vec<u8>> = bodies.into_iter().enumerate().map(|(k, body)| {
+        let a = k * fs; let e = (a + fs).min(n);
+        let mut o = vec![9u8, emax as u8]; put_uv(&mut o, body.len() as u64); o.extend(body);
+        let mut bw = BitWriter::new();
+        for i in a..e { let b = x[i]; if v[i] == 0 { if b == 0 { bw.put(0, 1); } else { bw.put(1, 1); bw.put(b as u64, 32); } }
+            else { let ee = (b >> 23) & 0xff; let d = emax - ee; let m = (b & 0x7fffff) | 0x800000; bw.put((m & ((1u32 << d) - 1)) as u64, d); } }
+        o.extend(bw.finish()); o }).collect();
+    out
+}
+pub fn decode_float_frame_ctx(d: &[u8], n: usize, ctx: &mut Ctx) -> Result<Vec<u32>> {
+    if d.first() != Some(&9) { *ctx = Ctx::default(); return decode_float_frame(d, n); }
+    if d.len() < 2 { return err("float frame"); }
+    let emax = d[1] as u32; if emax == 0 || emax == 255 { return err("float exponent"); }
+    let mut pos = 2; let bl = get_uv(d, &mut pos)? as usize; if pos + bl > d.len() || bl == 0 { return err("float body eof"); }
+    let v = decode_int_frame_ctx(&d[pos..pos + bl], n, None, ctx)?; pos += bl;
+    let mut br = BitReader::new(&d[pos..]); let mut out = Vec::with_capacity(n);
+    for &vi in &v {
+        if vi == 0 { let fl = br.get(1)?; out.push(if fl == 1 { br.get(32)? as u32 } else { 0 }); }
+        else { let neg = vi < 0; let i = vi.unsigned_abs(); if i >= 1 << 24 { return err("float int range"); }
+            let lz = 63 - i.leading_zeros(); let dd = 23 - lz; let fr = br.get(dd)?;
+            let m = ((i << dd) | fr) as u32; if emax <= dd { return err("float exponent"); }
+            out.push(((neg as u32) << 31) | ((emax - dd) << 23) | (m & 0x7fffff)); }
+    }
+    Ok(out)
 }
