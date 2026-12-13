@@ -375,7 +375,7 @@ fn encode_lms(pr: &Pred) -> Option<(Vec<u8>, Vec<u64>)> {
     let e1: Vec<i64> = pr.us.iter().map(|&u| unzz(u)).collect();
     let base: u64 = pr.us.iter().map(|&u| (64 - u.leading_zeros()) as u64).sum();
     let mut best: Option<(u64, u8, Vec<i64>)> = None;
-    let long_ok = e1.len() >= 4096; let n = e1.len();
+    let long_ok = e1.len() >= 1024; let n = e1.len();
     // v1.1 second pass: presets sharing a first stage reuse its output (the 256-tap stage runs once, not twice)
     let mut memo: Vec<((usize, u32, i16), Vec<i64>)> = Vec::new();
     for p in 1..=crate::lms::PRESETS7.len() as u8 {
