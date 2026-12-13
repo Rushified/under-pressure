@@ -4,7 +4,7 @@
 
 [▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v1.2.1
 
-`libunderpressure` is the reference encoder/decoder. Every sample is restored **bit-exact** (24-bit integer or 32-bit float), and per-segment checksums are verified on every decode.
+`libunderpressure` is the reference encoder/decoder. Every sample is restored **bit-exact** (16-bit or 24-bit integer, or 32-bit float), and per-segment checksums are verified on every decode.
 
 ## The 3-level tree
 
@@ -72,6 +72,37 @@ Segment decode time = what a player waits for after a start or seek (sdk/rust/ex
 
 Host-observed numbers through the real CLAP plugin (block 128, real-time paced, seek in All mode): wtc seek first audio dropped from **37.3 ms (strict, multi-threaded) to 22.7 ms (stepped)**, and the output is bit-exact full Level 2 from 81 ms. Orbit dropped from 18.7 ms to **8.0 ms**, bit-exact full Level 2 from 67 ms. Before 1.2.1, the plugin used 2 decode threads and the wtc seek resume was ~150 ms. Live WASM player (Node, per segment): root 22.6 ms SIMD / 69.4 ms baseline on wtc, 7.6 / 13.4 ms on orbit. Before, playback waited for the whole Level 2 decode (~1.2 s SIMD / ~3.6 s baseline on wtc).
 
+## Install
+
+**Prebuilt binaries:** download `upa-<tag>-<target>.tar.gz` (Linux x86_64, macOS arm64 / x86_64) or `.zip` (Windows x86_64)
+from [GitHub Releases](https://github.com/Rushified/under-pressure/releases), unpack and put `upa` on your `PATH`. The CLAP plugin is attached to the same release.
+
+**From source with Cargo** (Rust stable):
+
+```sh
+cargo install --git https://github.com/Rushified/under-pressure --locked   # installs the upa CLI
+upa encode song.wav song.upa && upa decode song.upa roundtrip.wav
+```
+
+## Where UPA wins vs. where FLAC / WavPack still win
+
+Measured on this machine (`bench/`); every row is a bit-exact round trip. Percentages are of the original PCM size.
+
+| Case | UPA | FLAC `-8` | WavPack `-hhx6` | Verdict |
+|---|---:|---:|---:|---|
+| 11-ch 24/96 studio master (above) | **26.76%** (`default`) | 28.81% | 29.42% | UPA wins |
+| 43 genuine 24-bit stereo tracks, 30 s each (50-track run) | **60.66%** (`max`) | 61.62% (`-8 -e -p`) | 61.31% | UPA smallest on 43/43 vs FLAC, 40/43 vs WavPack |
+| 24/96 solo piano (CC0 #1, 30 s) | **47.83%** | 48.35% | — | UPA wins |
+| 16-bit stereo in a 24-bit container (CC0 #6 taiko, 30 s) | 28.86% | **27.84%** | — | FLAC still `1 pp smaller (UPA was 59.96% before 1.2.1) |
+| Native 16-bit stereo, transient-heavy (CC0 #6 taiko, 30 s) | 43.29% | **41.72%** | — | FLAC wins by 1.6 pp |
+| Native 16-bit mono (CC0 #4 a cappella, 30 s) | **53.17%** | 54.15% | — | UPA wins (new mono root) |
+| 5.1 film mixes (50-track run) | 59.1–78.2% | **41.8–57.3%** (FLAC / WavPack) | | FLAC / WavPack win: the stereo downmix root costs `17–21 pp |
+| Decode speed, 30 s stereo clips (50-track run) | `300–420× RT | **`513–531× RT** | `546× RT | FLAC / WavPack decode 1.4–1.8× faster |
+| Encode speed (50-track median) | 63–84× RT | **148× RT** | 9.8× RT | FLAC `-8` encodes fastest; UPA `12× faster than FLAC `-8 -e -p` |
+
+What only UPA does: instant Level 1 stereo playback of any multichannel file, per-channel / per-segment random access over
+HTTP ranges, and bit-exact spatial-object metadata in the same file.
+
 ## Build
 
 ```sh
@@ -98,7 +129,7 @@ o.root = RootMode::Pair(0, 1);
 let st = encode_file("in.wav", "out.upa", &o)?;      // st.lms_preset_frames: frames per LMS preset chosen
 ```
 
-Inputs are WAV / RF64 / WAVE_FORMAT_EXTENSIBLE, 24-bit integer or 32-bit float.
+Inputs are WAV / RF64 / WAVE_FORMAT_EXTENSIBLE, 16-bit or 24-bit integer or 32-bit float. 16-bit files decode back to 16-bit WAVs; 16-bit audio stored in a 24-bit container is detected and coded at its real depth (wasted-LSB shift). The bitstream is specified in [SPEC.md](SPEC.md).
 
 ### WebAssembly
 

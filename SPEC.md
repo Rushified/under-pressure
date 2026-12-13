@@ -1,0 +1,139 @@
+# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x03 (libunderpressure 1.2.1)
+
+This document describes the container and frame formats exactly as implemented in `src/` (the reference
+implementation is normative where this text is silent). All multi-byte integers are **little-endian**. `uv` = unsigned
+LEB128 varint (7 bits per byte, low group first, high bit = continuation, max 63 bits). `zz(v)` = zigzag
+(`(v << 1) ^ (v >> 63)`). Bit fields (`BitWriter`) are packed **LSB-first** into bytes.
+
+## 1. File layout
+
+```
+[header][index][spatial static blob (optional)][segment 0 branch blobs][segment 1 branch blobs]...
+```
+
+Audio is cut into **segments** of `frame_size × frames_per_seg` samples (1 s by default; ~1.02 s at `--level max`).
+Every segment is independently decodable (all predictor state resets at segment boundaries), which gives O(1) seek.
+Inside a segment each **branch** (tree node) is a separate byte range, so a decoder reads only the branches it needs.
+
+## 2. Header
+
+| Field | Type | Notes |
+|---|---|---|
+| magic | 4 bytes | `UPA1` |
+| version | u16 | 1 |
+| reserved | u16 | 0 |
+| header_len | u32 | total header bytes (offset of the index) |
+| sample_rate | u32 | 1 .. 16,000,000 |
+| format | u8 | 1 = int24, 2 = float32, **3 = int16 (v1.2)** |
+| profile | u8 | 0x01 (v1.0), 0x02 (v1.1), **0x03 (v1.2: written by 1.2.1)** |
+| channels | u16 | 1 .. 4096 |
+| frame_size | u32 | samples per frame, 1 .. 2^20 |
+| frames_per_seg | u32 | 1 .. 2^16 |
+| total_samples | u64 | per channel, ≤ 2^40 |
+| nseg | u32 | must equal ceil(total_samples / (frame_size × frames_per_seg)) |
+| root_mode | u8 | 0 = downmix, 1 = pair, **2 = mono (v1.2)** |
+| root_a, root_b | u16, u16 | pair: the two master channels; mono: 0, 0; downmix: 0xFFFF |
+| root_pred | u8 | 1 = Level 2 channel frames may predict from the root |
+| n_branches | u32 | 1 .. 8192; branch 0 must be the root |
+| branches | n × {kind u8, level u8, channel u16, parent u16, name: u8 len + UTF-8} | kind 0 = root (L1), 1 = channel (L2), 2 = spatial leaf (L3) |
+| n_presets | u16 | then n × {name, u16 count, count × u16 channel (0xFFFF = root)} |
+| spatial_off, spatial_len | u64, u64 | static spatial blob (0, 0 if none) |
+
+Decoders must reject: unknown version/profile/format; format 3 or root_mode 2 with profile < 3; root_mode > 2;
+root_mode 2 with channels ≠ 1; any limit above.
+
+### Sample formats
+* **int24 (1)**: signed 24-bit samples carried as i64.
+* **int16 (3, v1.2)**: the source is 16-bit PCM. Samples are carried **at 24-bit scale** (`x16 << 8`), so every codec path
+  is shared with int24 and the wasted-LSB shift (§5.4) removes the padding. Decoders writing PCM output 16-bit (`x >> 8`);
+  APIs that deliver 24-bit PCM may deliver the 24-bit-scale value (the C ABI `upa_format` reports int24 and
+  `upa_bits_per_sample` reports 16).
+* **float32 (2)**: IEEE-754 bit patterns, coded bit-exactly (§5.6).
+
+## 3. Index
+
+Immediately after the header: for each segment, `u64 offset` of its first branch blob, then for each branch
+`u32 length, u32 checksum`. Branch blobs of a segment are contiguous in branch order.
+
+**Checksum**: FNV-1a-style 64-bit hash per frame (`h = (h ^ v) * 0x100000001b3`, start `0xcbf29ce484222325`, over each
+decoded sample as u64; int samples sign-extended, float samples as their u32 bits). The root hashes L then R
+(mono root: the channel twice). Per-frame hashes are folded:
+`s = H0; for h: s = rotl((s ^ h) * P, 17)`; checksum = `(s ^ (s >> 32)) as u32`. Spatial leaves hash their decoded series values.
+A mismatch is a hard decode error.
+
+## 4. The tree (levels)
+
+* **Level 1 — root (branch 0)**. Always playable alone as stereo.
+  * *pair* (default for 2 channels): master channels root_a / root_b are the root; they have no Level 2 branch.
+  * *mono* (v1.2, default for 1 channel): the single channel is the root, coded as one chain; stereo playback is L = R = ch0. No Level 2 branch.
+  * *downmix* (default for > 2 channels): an encoder-side stereo downmix (static pan per channel, optional dynamic object
+    pans from the spatial JSON, peak-normalised). For int16 sources it is rounded to multiples of 256. Every master channel then has its own Level 2 branch.
+* **Level 2 — channel branches** (kind 1): one master channel each, depending only on the root (when root_pred = 1), never on siblings.
+* **Level 3 — spatial leaves** (kind 2): per-segment integer series of object metadata (`src/spatial.rs`).
+
+## 5. Branch blobs and frames
+
+A branch blob is a sequence of frames: `uv length` + frame bytes, one per frame of the segment (the last frame may be short).
+Frames of one (branch, segment) form a **chain** decoded in order with a carried context (§5.3).
+
+### 5.1 Root frames
+* pair / downmix, int: `[stereo mode u8][uv len_a][frame a][uv len_b][frame b]`, where a/b are int frames and mode
+  0 = (L, R), 1 = (L, S), 2 = (R, S), 3 = (M, S) with S = L − R, M = (L + R) >> 1; decode M/S as
+  `mid = (M << 1) | (S & 1); L = (mid + S) >> 1; R = (mid − S) >> 1`. Substreams a and b are separate chains.
+* float root: same packing, mode 0, float frames.
+* **mono root (v1.2)**: each root frame is a plain int frame (or float frame) of channel 0.
+
+### 5.2 Int frame modes (first byte)
+| Mode | Meaning |
+|---|---|
+| 0 | silent frame (all zero), 1 byte |
+| 1 | verbatim: n × i32 |
+| 2 | v1.0 body (varint coefficients, static rANS) |
+| 3 | v1.1 body: packed coefficients, static rANS |
+| 4 | v1.1 body: packed coefficients, adaptive-scale rANS |
+| 5 | own LPC + multi-tap FIR from the whitened root (L2 only) |
+| 6 | LPC + legacy i64 sign-sign LMS cascade (`LMS_PRESETS`) |
+| 7 | LPC + SIMD-exact i16 sign-sign LMS cascade (`lms::PRESETS7`) |
+| 8 | stateful chain frame (§5.3) |
+| **10** | **v1.2 wasted-LSB wrapper (§5.4)** |
+
+**Body** (modes 2–4): `[sel u8: 0 none, 1 root L, 2 root R][uv zz(cc) if sel][order u8 ≤ 32][shift u8 ≤ 30 if order][coefs]`
+then the residual. v1.1 coefficients: `[width u8 ≤ 33]` then order × zz(coef) in `width` bits, byte padded.
+Reconstruction: residual → (LMS undo, modes 6/7) → LPC restore `x[i] = e[i] + (Σ c[j]·x[i−1−j]) >> shift` (wrapping i64,
+warm-up uses the available history) → root add `x[i] += (cc · root_sel[i]) >> 14`.
+
+### 5.3 Mode 8 (stateful chain frame)
+`[8][flags][sel][cc?][order shift width coefs]?[r | k<<4][mean uv]?[table]?[uv rans_len][rans][raw bits]`.
+flags: b0 reuse previous coefficients, b1 reuse previous rANS table, b2 continue the adaptive-scale accumulator, b3 must be 0,
+b4–7 LMS preset (0 = none; 1–8 = `PRESETS7`, state carried across frames). The LPC history (last 32 samples, and the root
+history for sel > 0) is carried across frames of the chain. Any non-mode-8 frame resets the carried coefficient/table/adapt/LMS state.
+
+### 5.4 Mode 10: wasted-LSB shift (v1.2)
+`[10][k u8, 1..23][inner int frame]`. The inner frame (any int mode except 10, possibly mode 8 using the chain context)
+codes `x >> k`; any root predictor input is also used as `root >> k` (arithmetic shift). Output: `x = inner << k`.
+The reference encoder applies it per (branch, segment) chain with k = number of trailing zero bits common to every sample of
+the chain (so every frame in the chain has the same k), e.g. k = 8 for 16-bit audio in a 24-bit container or for format 3.
+The chain context holds shifted-domain history. UPA_NO_WASTED=1 disables it in the encoder.
+
+### 5.5 Entropy coding
+Zigzagged residuals `u` are split into a symbol (130-symbol alphabet: u < 8 direct; otherwise symbol
+`8 + 2(k−3) + bit(k−1)` with k = floor(log2 u)) plus `k−1` raw mantissa bits. Symbols are coded with 32-bit rANS
+(12-bit probabilities, L = 2^23, byte renormalisation; encoder writes reversed, decoder starts from 4 big-endian state bytes).
+Table: `[lo u8][hi u8]` then 4-bit quantised frequencies per symbol lo..hi (two per byte), normalised to 4096
+(`QRAW = 0,1,2,3,5,8,13,23,38,64,108,181,304,512,861,1448`). Adaptive-scale mode: param byte `r | k<<4`, running
+mean A (`A += ((u << 4) − A) >> r`, u capped at 2^40), shift `s = max(0, bitlen(A >> 4) − k)`; the table models u >> s and
+the raw stream carries the bucket mantissa then the s low bits per sample.
+
+### 5.6 Float frames
+Mode 0/1 as int; modes 2–4: `[mode][emax u8][body of the integer part][raw bits]` where each value's integer part is
+`±(mantissa|0x800000) >> (emax − e)` and the shifted-out bits (or a zero/escape flag + 32 raw bits) follow. Mode 9 = the
+same with one emax per (branch, segment) and a mode-8 chain body: `[9][emax][uv len][int frame][raw bits]`.
+
+## 6. Spatial metadata
+The static blob holds the JSON template (numbers replaced by series references), metadata rate and series descriptors
+(object, key, channel, decimals, style, length). Each Level 3 leaf blob per segment holds the integer series of that
+segment, order-2 predicted and rANS coded. A full decode rebuilds the JSON byte-identically when the source was canonical.
+
+## 7. Conformance
+`conformance/vectors/` holds golden files (native 16-bit stereo, 16-in-24 stereo, 16-bit mono root, 24/48 stereo, 5.1 24/48,
+8 ch 24/96, 4 ch float/48) with SHA-256 of the raw decoded PCM in `conformance/SHA256SUMS`; `bash conformance/verify.sh` checks them.
