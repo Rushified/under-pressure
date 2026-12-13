@@ -241,6 +241,9 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let bed_pair = match &o.spatial_json { Some(p) => { let sp = SpatialModel::build(&std::fs::read_to_string(p)?, nch)?;
         let pick = |az: f64| sp.bed.iter().filter(|b| !b.2 && (b.0 as usize) < nch).min_by(|a, b| (a.1 - az).abs().partial_cmp(&(b.1 - az).abs()).unwrap()).map(|b| b.0);
         match (pick(30.0), pick(-30.0)) { (Some(a), Some(b)) if a != b => Some((a, b)), _ => Some((0, 1)) } } None => None };
+    // v2.3.1 R4: JX only where R3 measured a gain (16-bit, float; not 24-bit int or mono); fast tries fewer pairings.
+    crate::frame::JX_ON.store(nch > 1 && (info.float || info.bits != 24), std::sync::atomic::Ordering::Relaxed);
+    crate::frame::JX_PAIRS.store(if o.level == Level::Max { 0xF } else { FAST_JX_PAIRS }, std::sync::atomic::Ordering::Relaxed);
     let plans = o.plans(info.bits, info.float, nch, bed_pair);
     if plans.len() == 1 { let mut st = encode_file_raw(inp, outp, &plans[0])?; st.secs = clock() - t0; return Ok(st); }
     // v2.3.1 round 2: plans run concurrently. The thread budget is split across plans (no oversubscription); the plan workers
@@ -729,3 +732,6 @@ fn overlap<A: Send, W: FnOnce() -> A + Send, O: FnOnce() -> Result<()>>(threads:
         std::thread::scope(|sc| { let h = sc.spawn(work); let b = other(); (h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), b) })
     }
 }
+
+/// Stereo pairings (bit m = root mode m) the fast level adds to its probed mode under JX.
+pub const FAST_JX_PAIRS: u8 = 0x4;

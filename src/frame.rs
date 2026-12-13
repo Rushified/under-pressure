@@ -483,7 +483,7 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
     // pass 1: per-frame LPC choice, warm-history residual, coefficient reuse
     let mut ctx = Ctx::default(); let mut e1: Vec<i64> = Vec::with_capacity(n);
     let mut meta: Vec<(u8, i64, Option<(Vec<i32>, u32)>, Option<(u8, Vec<i32>)>)> = Vec::with_capacity(nfr);
-    let jx_taps = jx_taps();
+    let jx_taps = jx_k();
     for k in 0..nfr {
         let a = k * fs; let e = (a + fs).min(n); let xf = &x[a..e]; let rf = rs(a, e);
         let pr = choose(xf, rf, window, mo);
@@ -613,7 +613,7 @@ pub fn encode_root_chain_t(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: 
     let probe_mode = || { let z = crate::par::par_map(4, threads, |i| sz(&encode_chain(sigs[i], None, fs, window, mo.min(8), &[]))); best_of(&z) };
     let cands: Vec<u8> = match exact { 0 => vec![est_mode()], 1 => vec![probe_mode()], 2 => { let (a, b) = (probe_mode(), est_mode()); if a == b { vec![a] } else { vec![a, b] } }, _ => vec![0, 1, 2, 3] };
     // v2.3.1 R3: plain-size probes ignore how well B|A codes under JX (e.g. #69: 68.9% -> 66.5%), so with JX every pairing is coded.
-    let cands = if xpred && jx_taps() > 0 && std::env::var_os("UPA_STEREO_SEARCH").is_none() { vec![0, 1, 2, 3] } else { cands };
+    let cands = if xpred && jx_k() > 0 && std::env::var_os("UPA_STEREO_SEARCH").is_none() { let mut c = cands; let m = jx_pairs(); for md in 0..4u8 { if m & (1 << md) != 0 && !c.contains(&md) { c.push(md); } } c } else { cands };
     // jobs: plain substreams needed by the candidates, plus (xpred) B-from-A variants; all coded concurrently
     let mut jobs: Vec<(usize, Option<usize>)> = vec![];
     for &md in &cands { let (x, y) = pair(md); for j in [(x, None), (y, None)] { if !jobs.contains(&j) { jobs.push(j); } } if xpred { let j = (y, Some(x)); if !jobs.contains(&j) { jobs.push(j); } } }
@@ -718,13 +718,52 @@ pub fn jx_taps() -> usize { static T: std::sync::OnceLock<usize> = std::sync::On
 pub fn residual_jx(h: &[i64], x: &[i64], co: &[i32], sh: u32, ah: &[i64], aux: &[i64], d: &[i32]) -> Vec<i64> {
     let mut b = Vec::with_capacity(h.len() + x.len()); b.extend_from_slice(h); b.extend_from_slice(x);
     let mut ab = Vec::with_capacity(ah.len() + aux.len()); ab.extend_from_slice(ah); ab.extend_from_slice(aux);
+    if let (Some(b32), Some(ab32)) = (to_i32(&b), to_i32(&ab)) { // SIMD path (bit-exact: i32 x i32 products, wrapping i64 sums)
+        let (cr, dr) = (rev(co), rev(d)); let (p, k, hl, al) = (co.len(), d.len(), h.len(), ah.len());
+        return (0..x.len()).map(|i| { let (idx, aidx) = (hl + i, al + i);
+            let s = if idx >= p && aidx + 1 >= k { jxk::dot(&b32[idx - p..idx], &cr).wrapping_add(jxk::dot(&ab32[aidx + 1 - k..=aidx], &dr)) } else { jx_pred(&b, idx, co, &ab, aidx, d) };
+            x[i].wrapping_sub(s >> sh) }).collect(); }
     (0..x.len()).map(|i| x[i].wrapping_sub(jx_pred(&b, h.len() + i, co, &ab, ah.len() + i, d) >> sh)).collect()
+}
+fn to_i32(v: &[i64]) -> Option<Vec<i32>> { v.iter().map(|&x| i32::try_from(x).ok()).collect() }
+fn rev(c: &[i32]) -> Vec<i32> { c.iter().rev().copied().collect() }
+/// JX dot kernels: wrapping i64 sum of i32 x i32 products (AVX2 / NEON / WASM SIMD128, scalar fallback; UPA_NO_AVX2 / UPA_NO_NEON force scalar).
+pub mod jxk {
+    pub fn scalar(a: &[i32], c: &[i32]) -> i64 { a.iter().zip(c).fold(0i64, |s, (&x, &y)| s.wrapping_add(x as i64 * y as i64)) }
+    #[cfg(target_arch = "x86_64")] #[target_feature(enable = "avx2")] unsafe fn avx2(a: &[i32], c: &[i32]) -> i64 { use std::arch::x86_64::*;
+        let n = a.len(); let mut acc = _mm256_setzero_si256(); let mut i = 0;
+        while i + 4 <= n { let va = _mm256_cvtepi32_epi64(_mm_loadu_si128(a.as_ptr().add(i) as *const __m128i)); let vc = _mm256_cvtepi32_epi64(_mm_loadu_si128(c.as_ptr().add(i) as *const __m128i));
+            acc = _mm256_add_epi64(acc, _mm256_mul_epi32(va, vc)); i += 4; }
+        let mut t = [0i64; 4]; _mm256_storeu_si256(t.as_mut_ptr() as *mut __m256i, acc); let mut s = t[0].wrapping_add(t[1]).wrapping_add(t[2]).wrapping_add(t[3]);
+        while i < n { s = s.wrapping_add(a[i] as i64 * c[i] as i64); i += 1; } s }
+    #[cfg(target_arch = "aarch64")] unsafe fn neon(a: &[i32], c: &[i32]) -> i64 { use std::arch::aarch64::*;
+        let n = a.len(); let mut acc = vdupq_n_s64(0); let mut i = 0;
+        while i + 2 <= n { acc = vaddq_s64(acc, vmull_s32(vld1_s32(a.as_ptr().add(i)), vld1_s32(c.as_ptr().add(i)))); i += 2; }
+        let mut s = vgetq_lane_s64(acc, 0).wrapping_add(vgetq_lane_s64(acc, 1)); while i < n { s = s.wrapping_add(a[i] as i64 * c[i] as i64); i += 1; } s }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] unsafe fn wasm(a: &[i32], c: &[i32]) -> i64 { use std::arch::wasm32::*;
+        let n = a.len(); let mut acc = i64x2_splat(0); let mut i = 0;
+        while i + 4 <= n { let va = v128_load(a.as_ptr().add(i) as *const v128); let vc = v128_load(c.as_ptr().add(i) as *const v128);
+            acc = i64x2_add(acc, i64x2_add(i64x2_extmul_low_i32x4(va, vc), i64x2_extmul_high_i32x4(va, vc))); i += 4; }
+        let mut s = i64x2_extract_lane::<0>(acc).wrapping_add(i64x2_extract_lane::<1>(acc)); while i < n { s = s.wrapping_add(a[i] as i64 * c[i] as i64); i += 1; } s }
+    #[inline] pub fn dot(a: &[i32], c: &[i32]) -> i64 {
+        #[cfg(target_arch = "x86_64")] { static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *A.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) { return unsafe { avx2(a, c) }; } }
+        #[cfg(target_arch = "aarch64")] { static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *N.get_or_init(|| std::env::var("UPA_NO_NEON").is_err()) { return unsafe { neon(a, c) }; } }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] { return unsafe { wasm(a, c) }; }
+        #[allow(unreachable_code)] scalar(a, c)
+    }
 }
 pub fn restore_jx(h: &[i64], res: &[i64], co: &[i32], sh: u32, ah: &[i64], aux: &[i64], d: &[i32]) -> Vec<i64> {
     let mut b = Vec::with_capacity(h.len() + res.len()); b.extend_from_slice(h);
     let mut ab = Vec::with_capacity(ah.len() + aux.len()); ab.extend_from_slice(ah); ab.extend_from_slice(aux);
-    for i in 0..res.len() { let p = jx_pred(&b, h.len() + i, co, &ab, ah.len() + i, d) >> sh; b.push(res[i].wrapping_add(p)); }
-    b.split_off(h.len())
+    let (hl, al, p, k) = (h.len(), ah.len(), co.len(), d.len()); let mut i0 = 0;
+    if let (Some(mut b32), Some(ab32)) = (to_i32(&b), to_i32(&ab)) { let (cr, dr) = (rev(co), rev(d)); // SIMD while every value fits i32
+        while i0 < res.len() { let (idx, aidx) = (hl + i0, al + i0);
+            let s = if idx >= p && aidx + 1 >= k { jxk::dot(&b32[idx - p..idx], &cr).wrapping_add(jxk::dot(&ab32[aidx + 1 - k..=aidx], &dr)) } else { jx_pred(&b, idx, co, &ab, aidx, d) };
+            let v = res[i0].wrapping_add(s >> sh); b.push(v); i0 += 1; match i32::try_from(v) { Ok(w) => b32.push(w), Err(_) => break } } }
+    for i in i0..res.len() { let p = jx_pred(&b, hl + i, co, &ab, al + i, d) >> sh; b.push(res[i].wrapping_add(p)); }
+    b.split_off(hl)
 }
 /// Least-squares joint solve (normal equations + Cholesky, tiny ridge) of own lags 1..p and aux lags 0..k-1; Q(sh) integer coefs.
 fn solve_joint(h: &[i64], x: &[i64], ah: &[i64], aux: &[i64], p: usize, k: usize) -> Option<(Vec<i32>, Vec<i32>, u32)> {
@@ -747,3 +786,10 @@ fn solve_joint(h: &[i64], x: &[i64], ah: &[i64], aux: &[i64], p: usize, k: usize
     let co: Vec<i32> = w[..p].iter().map(|&v| (v * q).round() as i32).collect(); let dd: Vec<i32> = w[p..].iter().map(|&v| (v * q).round() as i32).collect();
     Some((co, dd, sh))
 }
+
+/// v2.3.1 R4: material gate for JX (the container clears it for 24-bit int and mono input, where R3 showed no gain) and the
+/// stereo pairings tried under JX (bit m = mode m; UPA_JX_PAIRS overrides). Encoder-only; the decoder ignores both.
+pub static JX_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static JX_PAIRS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xF);
+pub fn jx_k() -> usize { if JX_ON.load(std::sync::atomic::Ordering::Relaxed) { jx_taps() } else { 0 } }
+pub fn jx_pairs() -> u8 { match std::env::var("UPA_JX_PAIRS").ok().and_then(|v| v.parse().ok()) { Some(m) => m, None => JX_PAIRS.load(std::sync::atomic::Ordering::Relaxed) } }
