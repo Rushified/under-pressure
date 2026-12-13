@@ -1,4 +1,4 @@
-# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x03 (libunderpressure 1.2.1)
+# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x04 (libunderpressure 2.3.1; reads 0x01-0x04)
 
 This document describes the container and frame formats exactly as implemented in `src/` (the reference
 implementation is normative where this text is silent). All multi-byte integers are **little-endian**. `uv` = unsigned
@@ -25,7 +25,7 @@ Inside a segment each **branch** (tree node) is a separate byte range, so a deco
 | header_len | u32 | total header bytes (offset of the index) |
 | sample_rate | u32 | 1 .. 16,000,000 |
 | format | u8 | 1 = int24, 2 = float32, **3 = int16 (v1.2)** |
-| profile | u8 | 0x01 (v1.0), 0x02 (v1.1), **0x03 (v1.2: written by 1.2.1)** |
+| profile | u8 | 0x01 (v1.0), 0x02 (v1.1), 0x03 (v1.2), **0x04 (v2.3.1: written by 2.3.1)** |
 | channels | u16 | 1 .. 4096 |
 | frame_size | u32 | samples per frame, 1 .. 2^20 |
 | frames_per_seg | u32 | 1 .. 2^16 |
@@ -138,3 +138,9 @@ segment, order-2 predicted and rANS coded. A full decode rebuilds the JSON byte-
 ## 7. Conformance
 `conformance/vectors/` holds golden files (native 16-bit stereo, 16-in-24 stereo, 16-bit mono root, 24/48 stereo, 5.1 24/48,
 8 ch 24/96, 4 ch float/48) with SHA-256 of the raw decoded PCM in `conformance/SHA256SUMS`; `bash conformance/verify.sh` checks them.
+
+## 8. Profile 0x04 (v2.3.1)
+Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame tools (1.2.1 decoders reject 0x04 files at the header):
+* **Stereo-root wasted-LSB pre-shift.** The int stereo root mode byte is `smode | (k << 3)` (bits 0-1 = the 5.1 stereo mode, bit 2 must be 0, k <= 23). The substreams code the stereo transform of `(L >> k, R >> k)`; after combining, the decoder outputs `L << k, R << k`. The encoder uses k = trailing zero bits common to L and R over the (root, segment) chain. This removes the redundant parity bit of M = (L + R) >> 1 that 0x03 carried for 16-bit sources (about 1 bit per stereo sample).
+* **Float stereo-root chains.** Float stereo root substreams may be mode-9 chains (5.6), one context per substream, reset per segment.
+* Encoder (not normative): `--level fast|default|max` picks frame geometry, LMS presets and the root from the input material (16-bit / 24-bit / 32-bit float, channel count, spatial JSON bed); `max` encodes several plans and keeps the smallest file.

@@ -1,6 +1,6 @@
 [package]
 name = "libunderpressure"
-version = "1.2.1"
+version = "2.3.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Under Pressure (.upa) v1 lossless tree audio codec: integer LPC + SIMD sign-LMS + rANS, profile 0x02 (reads 0x01)"

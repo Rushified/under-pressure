@@ -241,6 +241,17 @@ pub fn decode_root_int(d: &[u8], n: usize) -> Result<(Vec<i64>, Vec<i64>)> {
 }
 pub fn encode_root_float(l: &[u32], r: &[u32], window: &[f64], mo: usize) -> Vec<u8> { pack2(0, encode_float_frame(l, window, mo), encode_float_frame(r, window, mo)) }
 pub fn decode_root_float(d: &[u8], n: usize) -> Result<(Vec<u32>, Vec<u32>)> { let (_, a, b) = unpack2(d)?; Ok((decode_float_frame(a, n)?, decode_float_frame(b, n)?)) }
+/// v2.3.1 (profile 0x04): float stereo root whose substreams are mode-9 float chains (one Ctx per substream, reset per
+/// segment). Non-mode-9 substream frames decode statelessly, so 0x01-0x03 float roots decode identically through this path.
+pub fn decode_root_float_ctx(d: &[u8], n: usize, ca: &mut Ctx, cb: &mut Ctx) -> Result<(Vec<u32>, Vec<u32>)> {
+    let (m, a, b) = unpack2(d)?; if m != 0 { return err("bad float stereo mode"); }
+    Ok((decode_float_frame_ctx(a, n, ca)?, decode_float_frame_ctx(b, n, cb)?))
+}
+/// v2.3.1 float stereo root as two mode-9 float chains (pair or downmix root; L/R kept separate, mode byte 0).
+pub fn encode_root_float_chain(l: &[u32], r: &[u32], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
+    let fa = encode_float_chain(l, fs, window, mo, presets); let fb = encode_float_chain(r, fs, window, mo, presets);
+    fa.into_iter().zip(fb).map(|(x, y)| pack2(0, x, y)).collect()
+}
 
 /// v1.1 exhaustive search: several analysis windows x a ladder of orders x two precisions, scored by exact residual cost.
 pub fn windows(n: usize) -> Vec<Vec<f64>> {
@@ -554,6 +565,11 @@ pub fn decode_int_frame_ctx(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: 
 pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     let n = l.len(); let nfr = (n + fs - 1) / fs;
     if !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) { return (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_root_int(&l[a..e], &r[a..e], window, mo) }).collect(); }
+    // v2.3.1 (profile 0x04) root wasted-LSB pre-shift: the stereo transform runs on (L >> k, R >> k) so M = (L + R) >> 1
+    // no longer carries a redundant parity bit (16-bit sources in the 24-bit container lost 1 bit/sample on M in 0x03).
+    let k = if ROOT_SHIFT.load(std::sync::atomic::Ordering::Relaxed) { let o = l.iter().chain(r.iter()).fold(0u64, |a, &v| a | v as u64); if o == 0 { 0 } else { o.trailing_zeros().min(23) } } else { 0 };
+    let (lsv, rsv): (Vec<i64>, Vec<i64>);
+    let (l, r): (&[i64], &[i64]) = if k > 0 { lsv = l.iter().map(|&v| v >> k).collect(); rsv = r.iter().map(|&v| v >> k).collect(); (&lsv, &rsv) } else { (l, r) };
     let s: Vec<i64> = (0..n).map(|i| l[i] - r[i]).collect(); let m: Vec<i64> = (0..n).map(|i| (l[i] + r[i]) >> 1).collect();
     let mut tot = [0f64; 4];
     for k in 0..nfr { let a = k * fs; let e = (a + fs).min(n);
@@ -562,8 +578,11 @@ pub fn encode_root_chain(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: us
     let mut mode = 0u8; for i in 1..4 { if tot[i] < tot[mode as usize] { mode = i as u8; } }
     let (a, b): (&[i64], &[i64]) = match mode { 0 => (l, r), 1 => (l, &s), 2 => (r, &s), _ => (&m, &s) };
     let fa = encode_chain(a, None, fs, window, mo, presets); let fb = encode_chain(b, None, fs, window, mo, presets);
-    fa.into_iter().zip(fb).map(|(x, y)| pack2(mode, x, y)).collect()
+    let mb = mode | ((k as u8) << 3);
+    fa.into_iter().zip(fb).map(|(x, y)| pack2(mb, x, y)).collect()
 }
+/// v2.3.1 root pre-shift on/off (UPA_NO_ROOT_SHIFT=1 disables it; when off the encoder writes 0x03-compatible roots).
+pub static ROOT_SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn decode_root_int_ctx(d: &[u8], n: usize, ca: &mut Ctx, cb: &mut Ctx) -> Result<(Vec<i64>, Vec<i64>)> {
     let (mode, fa, fb) = unpack2(d)?;
     let a = decode_int_frame_ctx(fa, n, None, ca)?; let b = decode_int_frame_ctx(fb, n, None, cb)?;
@@ -575,6 +594,13 @@ pub fn split_root(d: &[u8]) -> Result<(u8, &[u8], &[u8])> { unpack2(d) }
 /// Turn decoded root substreams (A, B) back into (L, R) for the frame's stereo mode.
 pub fn combine_root(mode: u8, a: Vec<i64>, b: Vec<i64>, n: usize) -> Result<(Vec<i64>, Vec<i64>)> {
     if a.len() != n || b.len() != n { return err("root substream length"); }
+    // v2.3.1 (profile 0x04): mode byte = stereo mode (bits 0-1) | k << 3 (root wasted-LSB pre-shift, k <= 23); bit 2 must be 0.
+    let k = (mode >> 3) as u32; if mode & 4 != 0 || k > 23 { return err("bad stereo mode"); }
+    let (l, r) = combine_root_m(mode & 3, a, b, n)?;
+    if k == 0 { return Ok((l, r)); }
+    Ok((l.into_iter().map(|v| v.wrapping_shl(k)).collect(), r.into_iter().map(|v| v.wrapping_shl(k)).collect()))
+}
+fn combine_root_m(mode: u8, a: Vec<i64>, b: Vec<i64>, n: usize) -> Result<(Vec<i64>, Vec<i64>)> {
     Ok(match mode {
         0 => (a, b),
         1 => { let r = (0..n).map(|i| a[i].wrapping_sub(b[i])).collect(); (a, r) }

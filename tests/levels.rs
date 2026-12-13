@@ -25,7 +25,7 @@ fn signal(nch: usize, n: usize) -> Vec<Vec<u32>> {
 #[test]
 fn level_presets_and_geometry() {
     assert_eq!(Level::Fast.lms_presets(), vec![1, 2, 3, 4, 5]);
-    assert_eq!(Level::Default.lms_presets(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(Level::Default.lms_presets(), vec![1, 2, 3, 4, 5, 6, 7]); // v2.3.1: default 24-bit ceiling is 7
     assert_eq!(Level::Max.lms_presets(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(Level::default(), Level::Default); assert_eq!(EncodeOptions::default().level, Level::Default);
     for l in Level::ALL { assert_eq!(Level::parse(l.name()), Some(l)); }

@@ -18,7 +18,7 @@ fn run() -> Result<()> {
     let th: usize = fl.get("threads").and_then(|t| t.parse().ok()).unwrap_or_else(par::threads_default);
     match args.get(0).map(|s| s.as_str()) {
         Some("encode") => {
-            let mut o = EncodeOptions::default(); o.threads = th;
+            let mut o = EncodeOptions::with_level(Level::Default); o.threads = th;
             if let Ok(v) = std::env::var("UPA_STEP") { underpressure::frame::STEP.store(v.parse().unwrap_or(4), std::sync::atomic::Ordering::Relaxed); }
             { use std::sync::atomic::Ordering::Relaxed;
               if std::env::var("UPA_EXHAUSTIVE").is_ok() { underpressure::frame::PRUNE.store(false, Relaxed); underpressure::entropy::FULL_ADAPT_SEARCH.store(true, Relaxed); }
@@ -30,6 +30,8 @@ fn run() -> Result<()> {
             if let Some(v) = fl.get("level") { o.set_level(Level::parse(v).ok_or_else(|| UpaError(format!("--level must be fast|default|max, got {:?}", v)))?); }
             if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
             if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
+            if fl.contains_key("frame-ms") || fl.contains_key("seg-frames") || std::env::var("UPA_ST_PRESETS").is_ok() || std::env::var("UPA_NO_TUNING").is_ok() { o.material_tuning = false; }
+            if std::env::var("UPA_NO_ROOT_SHIFT").is_ok() { underpressure::frame::ROOT_SHIFT.store(false, std::sync::atomic::Ordering::Relaxed); }
             if let Some(v) = fl.get("max-order") { o.max_order = v.parse().map_err(|_| UpaError("max-order".into()))?; }
             if let Some(v) = fl.get("root") { o.root = RootMode::parse(v).ok_or_else(|| UpaError(format!("--root must be auto|downmix|pair:a,b, got {:?}", v)))?; }
             if fl.contains_key("no-root-pred") { o.root_pred = false; }
@@ -79,7 +81,7 @@ fn run() -> Result<()> {
             for (b, br) in h.branches.iter().enumerate() { println!("  [{}] L{} kind={} ch={} {} bytes={}", b, br.level, br.kind, br.channel, br.name, tot[b]); }
             for (n, l) in &h.presets { println!("  preset {} = {:?}", n, l); }
         }
-        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: LMS presets 1-5 | default (omitted): 1-6 | max: 1-8 + long frames; UPA_ST_PRESETS=1,2,.. overrides\n  --root auto (omitted): stereo input -> pair:0,1 (no redundant branches); mono / >2 ch -> downmix"); std::process::exit(2); }
+        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: 16-bit master (long frames, presets 1-8; other input 1-5) | default (omitted): general (16-bit long frames 1-6, 24-bit 1-7, float pair-root chains) | max: 24-bit+/float/spatial, tries several plans, keeps the smallest; UPA_ST_PRESETS=1,2,.. overrides\n  --root auto (omitted): stereo input -> pair:0,1 (no redundant branches); mono / >2 ch -> downmix"); std::process::exit(2); }
     }
     Ok(())
 }

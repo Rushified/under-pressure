@@ -117,6 +117,33 @@ mod wsimd {
 }
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] stage_loop!(run_wasm, wsimd::dot, wsimd::upd, wsimd::fus);
 
+/// v2.3.1 ARM NEON kernels (aarch64 always has NEON). Same wrapping i16 x i16 -> i32 lane sums as SSE2/AVX2/WASM
+/// (vmlal_s16 is modular per lane and wrapping addition is associative), so every build stays bit-identical.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+    #[inline(always)] pub unsafe fn dot(w: &[i16], h: &[i16]) -> i32 {
+        let n = w.len(); let h = &h[..n]; let mut acc = vdupq_n_s32(0); let mut k = 0;
+        while k + 8 <= n { let a = vld1q_s16(w.as_ptr().add(k)); let b = vld1q_s16(h.as_ptr().add(k));
+            acc = vmlal_s16(acc, vget_low_s16(a), vget_low_s16(b)); acc = vmlal_high_s16(acc, a, b); k += 8; }
+        let mut s = vaddvq_s32(acc); while k < n { s = s.wrapping_add(w[k] as i32 * h[k] as i32); k += 1; } s
+    }
+    #[inline(always)] pub unsafe fn upd(w: &mut [i16], a: &[i16], neg: bool) {
+        let n = w.len(); let a = &a[..n]; let mut k = 0;
+        while k + 8 <= n { let x = vld1q_s16(w.as_ptr().add(k)); let y = vld1q_s16(a.as_ptr().add(k));
+            vst1q_s16(w.as_mut_ptr().add(k), if neg { vsubq_s16(x, y) } else { vaddq_s16(x, y) }); k += 8; }
+        while k < n { w[k] = if neg { w[k].wrapping_sub(a[k]) } else { w[k].wrapping_add(a[k]) }; k += 1; }
+    }
+    #[inline(always)] pub unsafe fn fus(w: &mut [i16], a: &[i16], h: &[i16], s: i16) -> i32 {
+        let n = w.len(); let (a, h) = (&a[..n], &h[..n]); let sv = vdupq_n_s16(s); let mut acc = vdupq_n_s32(0); let mut k = 0;
+        while k + 8 <= n { let x = vmlaq_s16(vld1q_s16(w.as_ptr().add(k)), vld1q_s16(a.as_ptr().add(k)), sv); vst1q_s16(w.as_mut_ptr().add(k), x);
+            let b = vld1q_s16(h.as_ptr().add(k)); acc = vmlal_s16(acc, vget_low_s16(x), vget_low_s16(b)); acc = vmlal_high_s16(acc, x, b); k += 8; }
+        let mut r = vaddvq_s32(acc);
+        while k < n { let v = w[k].wrapping_add(a[k].wrapping_mul(s)); w[k] = v; r = r.wrapping_add(v as i32 * h[k] as i32); k += 1; } r
+    }
+}
+#[cfg(target_arch = "aarch64")] stage_loop!(run_neon, neon::dot, neon::upd, neon::fus);
+
 /// Dispatch one stage run to the widest exact kernel available.
 fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
     #[cfg(target_arch = "x86_64")] {
@@ -124,6 +151,7 @@ fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, 
         if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) { unsafe { run_avx2(inp, out, taps, sh, mu, undo, w, h, a) }; return; }
         unsafe { run_sse2(inp, out, taps, sh, mu, undo, w, h, a) }; return;
     }
+    #[cfg(target_arch = "aarch64")] { if std::env::var("UPA_NO_NEON").is_err() { unsafe { run_neon(inp, out, taps, sh, mu, undo, w, h, a) }; return; } }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] { unsafe { run_wasm(inp, out, taps, sh, mu, undo, w, h, a) }; return; }
     #[allow(unreachable_code)] unsafe { run_scalar(inp, out, taps, sh, mu, undo, w, h, a) }
 }

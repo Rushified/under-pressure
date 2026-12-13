@@ -72,7 +72,7 @@ impl Header {
         if r.take(4)? != MAGIC { return err("not a .upa file"); }
         let ver = r.u16()?; if ver != 1 { return err("unsupported .upa version"); } r.u16()?; r.u32()?;
         let sample_rate = r.u32()?; let format = r.u8()?; let profile = r.u8()?; let channels = r.u16()?;
-        if profile != crate::PROFILE_LPC_RANS && profile != crate::PROFILE_LPC_RANS_V11 && profile != crate::PROFILE_V12 { return err("unsupported codec profile"); }
+        if profile != crate::PROFILE_LPC_RANS && profile != crate::PROFILE_LPC_RANS_V11 && profile != crate::PROFILE_V12 && profile != crate::PROFILE_V2 { return err("unsupported codec profile"); }
         let frame_size = r.u32()?; let frames_per_seg = r.u32()?; let total_samples = r.u64()?; let nseg = r.u32()?;
         let root_mode = r.u8()?; let root_a = r.u16()?; let root_b = r.u16()?; let root_pred = r.u8()? != 0;
         let nb = r.u32()? as usize; let mut branches = Vec::new();
@@ -126,7 +126,7 @@ impl Level {
     pub fn name(self) -> &'static str { match self { Level::Fast => "fast", Level::Default => "default", Level::Max => "max" } }
     pub fn parse(s: &str) -> Option<Level> { match s.to_ascii_lowercase().as_str() { "fast" => Some(Level::Fast), "default" | "" => Some(Level::Default), "max" => Some(Level::Max), _ => None } }
     /// LMS cascade presets (crate::lms::PRESETS7, 1-based) searched for integer chains.
-    pub fn lms_presets(self) -> Vec<u8> { match self { Level::Fast => vec![1, 2, 3, 4, 5], Level::Default => vec![1, 2, 3, 4, 5, 6], Level::Max => (1..=8).collect() } }
+    pub fn lms_presets(self) -> Vec<u8> { match self { Level::Fast => vec![1, 2, 3, 4, 5], Level::Default => (1..=7).collect(), Level::Max => (1..=8).collect() } }
     pub fn frame_ms(self) -> f64 { match self { Level::Max => 16384.0 / 96.0, _ => 20.0 } }
     pub fn seg_frames(self) -> u32 { match self { Level::Max => 6, _ => 50 } }
 }
@@ -136,15 +136,38 @@ pub struct EncodeOptions { pub frame_ms: f64, pub seg_frames: u32, pub root: Roo
     /// Encoder level (LMS preset ceiling); see Level. Use EncodeOptions::with_level / set_level to also apply its frame geometry.
     pub level: Level,
     /// Explicit LMS preset list (1..=8); overrides both the level and UPA_ST_PRESETS when Some.
-    pub lms_presets: Option<Vec<u8>> }
+    pub lms_presets: Option<Vec<u8>>,
+    /// v2.3.1 material-targeted tuning: when true, encode_file picks frame geometry, LMS presets and the root from the
+    /// level AND the input (16-bit / 24-bit / 32-bit float, channel count, spatial JSON). Set by with_level / set_level.
+    pub material_tuning: bool }
 impl Default for EncodeOptions {
     fn default() -> Self { EncodeOptions { frame_ms: 20.0, seg_frames: 50, root: RootMode::Auto, root_pred: true, layout_az: None, spatial_json: None,
-        max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![], level: Level::Default, lms_presets: None } }
+        max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![], level: Level::Default, lms_presets: None, material_tuning: false } }
 }
 impl EncodeOptions {
     pub fn with_level(level: Level) -> Self { let mut o = EncodeOptions::default(); o.set_level(level); o }
     /// Sets the level and its frame geometry (frame_ms, seg_frames).
-    pub fn set_level(&mut self, level: Level) { self.level = level; self.frame_ms = level.frame_ms(); self.seg_frames = level.seg_frames(); }
+    pub fn set_level(&mut self, level: Level) { self.level = level; self.frame_ms = level.frame_ms(); self.seg_frames = level.seg_frames(); self.material_tuning = true; }
+    /// v2.3.1 candidate encode plans for this level and input material (encode_file keeps the smallest result).
+    /// fast    = master of 16-bit: long 170.7 ms frames x 6 (fewer frame headers, warmer chains), the full LMS search
+    ///           (presets 1-8, slower encode, decode cost unchanged in practice) + the root wasted-LSB pre-shift; other material keeps the light 1.2.1 fast path (presets 1-5, 20 ms).
+    /// default = general master: 16-bit -> the fast 16-bit path with presets 1-6; 24-bit -> 20 ms frames, presets 1-7;
+    ///           32-bit float / multichannel spatial -> float-chain stereo root on the bed front pair (no redundant downmix).
+    /// max     = 24-bit+ / float / spatial: every plan of default plus long-frame + 1024-tap plans, and a root search
+    ///           (bed pair vs downmix for integer spatial); the smallest file wins, so max never trails default.
+    pub fn plans(&self, bits: u16, float: bool, nch: usize, bed_pair: Option<(u16, u16)>) -> Vec<EncodeOptions> {
+        let long = (16384.0 / 96.0, 6u32); let short = (20.0, 50u32);
+        let mk = |g: (f64, u32), p: Vec<u8>, root: RootMode| { let mut o = self.clone(); o.frame_ms = g.0; o.seg_frames = g.1; if o.lms_presets.is_none() { o.lms_presets = Some(p); } if o.root == RootMode::Auto { o.root = root; } o.material_tuning = false; o };
+        let fpair = if float && nch > 2 { RootMode::Pair(bed_pair.map_or(0, |p| p.0), bed_pair.map_or(1, |p| p.1)) } else { RootMode::Auto };
+        let spatial_int = !float && nch > 2 && bed_pair.is_some();
+        match self.level {
+            Level::Fast => if bits == 16 { vec![mk(long, (1..=8).collect(), RootMode::Auto)] } else { vec![mk(short, vec![1, 2, 3, 4, 5], fpair)] },
+            Level::Default => if bits == 16 { vec![mk(long, vec![1, 2, 3, 4, 5, 6], RootMode::Auto)] } else if float { vec![mk(short, vec![1, 2, 3, 5], fpair)] } else { vec![mk(short, (1..=7).collect(), RootMode::Auto)] },
+            Level::Max => { let all: Vec<u8> = (1..=8).collect(); let mut v = vec![mk(long, all.clone(), fpair.clone()), mk(short, all.clone(), fpair.clone())];
+                if spatial_int { v.push(mk(long, all.clone(), RootMode::Pair(bed_pair.unwrap().0, bed_pair.unwrap().1))); }
+                v }
+        }
+    }
     /// Effective LMS presets for 24-bit integer chains: lms_presets > UPA_ST_PRESETS > level.
     pub fn int_lms_presets(&self) -> Vec<u8> {
         let v = self.lms_presets.clone().or_else(crate::frame::env_presets).unwrap_or_else(|| self.level.lms_presets());
@@ -203,7 +226,24 @@ fn h_i(mut h: u64, x: &[i64]) -> u64 { for &v in x { h = (h ^ (v as u64)).wrappi
 fn h_f(mut h: u64, x: &[u32]) -> u64 { for &v in x { h = (h ^ v as u64).wrapping_mul(HP); } h }
 fn fold(hs: &[u64]) -> u32 { let mut s = H0; for &h in hs { s = (s ^ h).wrapping_mul(HP).rotate_left(17); } (s ^ (s >> 32)) as u32 }
 
+/// Encode a WAV file. With material_tuning (any --level), runs the level's v2.3.1 plans for this input and keeps the smallest.
 pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeStats> {
+    if !o.material_tuning { return encode_file_raw(inp, outp, o); }
+    let t0 = clock();
+    let info = PcmReader::open(inp)?.info.clone(); let nch = info.channels as usize;
+    let bed_pair = match &o.spatial_json { Some(p) => { let sp = SpatialModel::build(&std::fs::read_to_string(p)?, nch)?;
+        let pick = |az: f64| sp.bed.iter().filter(|b| !b.2 && (b.0 as usize) < nch).min_by(|a, b| (a.1 - az).abs().partial_cmp(&(b.1 - az).abs()).unwrap()).map(|b| b.0);
+        match (pick(30.0), pick(-30.0)) { (Some(a), Some(b)) if a != b => Some((a, b)), _ => Some((0, 1)) } } None => None };
+    let plans = o.plans(info.bits, info.float, nch, bed_pair);
+    if plans.len() == 1 { let mut st = encode_file_raw(inp, outp, &plans[0])?; st.secs = clock() - t0; return Ok(st); }
+    let mut best: Option<(EncodeStats, String)> = None;
+    for (i, p) in plans.iter().enumerate() {
+        let tmp = format!("{}.plan{}.tmp", outp, i); let st = encode_file_raw(inp, &tmp, p)?;
+        if best.as_ref().map_or(true, |b| st.bytes < b.0.bytes) { if let Some((_, f)) = best.take() { let _ = std::fs::remove_file(f); } best = Some((st, tmp)); } else { let _ = std::fs::remove_file(&tmp); }
+    }
+    let (mut st, f) = best.unwrap(); std::fs::rename(&f, outp)?; st.secs = clock() - t0; Ok(st)
+}
+fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeStats> {
     let t0 = clock();
     let mut rdr = PcmReader::open(inp)?; let info = rdr.info.clone();
     let format = if info.float && info.bits == 32 { FMT_F32 } else if !info.float && info.bits == 24 { FMT_INT24 } else if !info.float && info.bits == 16 { FMT_INT16 } else { return err(format!("unsupported sample format: {}-bit float={}", info.bits, info.float)); };
@@ -232,7 +272,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         d.master = if peak > 0.0 { (8388607.0 * 0.98 / peak).min(1.0) } else { 1.0 };
     } }
     let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
-    let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_V12, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
+    let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_V2, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
         total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, root_pred: o.root_pred && is_int && root_mode != ROOT_MONO, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
     let hb = hdr.to_bytes(); let il = hdr.index_len();
     let mut file = File::create(outp)?; file.write_all(&hb)?; file.write_all(&vec![0u8; il])?;
@@ -283,10 +323,10 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         for (ti, c) in chains.into_iter().enumerate() { per[ti % batch.len()].extend(c); }
         per
     } else if frame::FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed) { batch.iter().map(|(_, cnt, chans, root)| { let cnt = *cnt;
-        let fr = |k: usize| (k * fs, (k * fs + fs).min(cnt)); let nfr = (cnt + fs - 1) / fs;
+        let fr = |k: usize| (k * fs, (k * fs + fs).min(cnt));
         let per = par_map(n_audio, th, |b| -> Vec<(Vec<u8>, u64)> { match (root, chans) {
             (RootSig::F(l, _), _) if b == 0 && root_mode == ROOT_MONO => frame::encode_float_chain(l, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(h_f(H0, &l[a..e]), &l[a..e])) }).collect(),
-            (RootSig::F(l, r), _) if b == 0 => (0..nfr).map(|k| { let (a, e) = fr(k); (frame::encode_root_float(&l[a..e], &r[a..e], &window, mo), h_f(h_f(H0, &l[a..e]), &r[a..e])) }).collect(),
+            (RootSig::F(l, r), _) if b == 0 => frame::encode_root_float_chain(l, r, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(h_f(H0, &l[a..e]), &r[a..e])) }).collect(),
             (_, Seg::F(v)) => { let c = branches[b].channel as usize; frame::encode_float_chain(&v[c], fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
             _ => unreachable!() } });
         per.into_iter().flatten().collect::<Vec<_>>() }).collect()
@@ -519,7 +559,7 @@ impl UpaFile {
                             (Chan::I(l), Chan::I(r)) => { let a = frame::decode_int_frame_ctx(d, n, None, &mut ca)?; hs.push(h_i(h_i(H0, &a), &a)); l.extend_from_slice(&a); r.extend_from_slice(&a); if use_rt { pg.publish(fi, a.clone(), a); } }
                             _ => unreachable!() } continue; }
                         match (&mut l, &mut r) {
-                            (Chan::F(l), Chan::F(r)) => { let (a, b) = frame::decode_root_float(d, n)?; hs.push(h_f(h_f(H0, &a), &b)); l.extend(a); r.extend(b); }
+                            (Chan::F(l), Chan::F(r)) => { let (a, b) = frame::decode_root_float_ctx(d, n, &mut ca, &mut cb)?; hs.push(h_f(h_f(H0, &a), &b)); l.extend(a); r.extend(b); }
                             (Chan::I(l), Chan::I(r)) => { let (a, b) = if split_rt { let (mode, fa, _) = frame::split_root(d)?; let a = frame::decode_int_frame_ctx(fa, n, None, &mut ca)?;
                                 frame::combine_root(mode, a, halvesr[ri].take(fi)?, n)? } else { frame::decode_root_int_ctx(d, n, &mut ca, &mut cb)? }; hs.push(h_i(h_i(H0, &a), &b)); l.extend_from_slice(&a); r.extend_from_slice(&b); if use_rt { pg.publish(fi, a, b); } }
                             _ => unreachable!() } }
