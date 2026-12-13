@@ -30,7 +30,7 @@ fn run() -> Result<()> {
             if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
             if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
             if let Some(v) = fl.get("max-order") { o.max_order = v.parse().map_err(|_| UpaError("max-order".into()))?; }
-            if let Some(v) = fl.get("root") { if let Some(p) = v.strip_prefix("pair:") { let (a, b) = p.split_once(',').ok_or_else(|| UpaError("pair:a,b".into()))?; o.root = RootMode::Pair(a.parse().unwrap(), b.parse().unwrap()); } }
+            if let Some(v) = fl.get("root") { o.root = RootMode::parse(v).ok_or_else(|| UpaError(format!("--root must be auto|downmix|pair:a,b, got {:?}", v)))?; }
             if fl.contains_key("no-root-pred") { o.root_pred = false; }
             if let Some(v) = fl.get("layout") { o.layout_az = Some(v.split(',').map(|x| x.parse().unwrap_or(0.0)).collect()); }
             if let Some(v) = fl.get("spatial") { o.spatial_json = Some(v.clone()); }
@@ -78,7 +78,7 @@ fn run() -> Result<()> {
             for (b, br) in h.branches.iter().enumerate() { println!("  [{}] L{} kind={} ch={} {} bytes={}", b, br.level, br.kind, br.channel, br.name, tot[b]); }
             for (n, l) in &h.presets { println!("  preset {} = {:?}", n, l); }
         }
-        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: LMS presets 1-5 | default (omitted): 1-6 | max: 1-8 + long frames; UPA_ST_PRESETS=1,2,.. overrides"); std::process::exit(2); }
+        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: LMS presets 1-5 | default (omitted): 1-6 | max: 1-8 + long frames; UPA_ST_PRESETS=1,2,.. overrides\n  --root auto (omitted): stereo input -> pair:0,1 (no redundant branches); mono / >2 ch -> downmix"); std::process::exit(2); }
     }
     Ok(())
 }

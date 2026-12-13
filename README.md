@@ -12,7 +12,7 @@ A `.upa` file is a tree, not a flat interleaved stream. A front-loaded byte-offs
 
 | Level | Name | Contents | Who reads it |
 |---|---|---|---|
-| **1** | **Stereo Root** | A lossless stereo signal: either a stereo downmix (static bed pans + dynamic object pans from the spatial metadata), or a chosen master pair (`--root pair:a,b`, for example the main L/R mics) | Phones, car stereos, earbuds — anything stereo |
+| **1** | **Stereo Root** | A lossless stereo signal: either a stereo downmix (static bed pans + dynamic object pans from the spatial metadata), or a chosen master pair (`--root pair:a,b`, for example the main L/R mics). **2-channel input defaults to `pair:0,1`** (the stereo signal *is* the root, no redundant Level 2 branches); mono and multichannel default to the downmix root (`--root auto|downmix|pair:a,b`) | Phones, car stereos, earbuds — anything stereo |
 | **2** | **Primary Channel Branches** | One independently addressable branch per discrete channel (bed speakers, objects, extra mics). Integer branches may be predicted from the root | Surround rigs, DAWs, mixing and editing |
 | **3** | **Spatial Leaves** | Per-object spatial metadata (azimuth, elevation, distance, gain… at the metadata frame rate) attached to its channel branch, plus a static template. The original spatial JSON is rebuilt byte-for-byte | Object renderers, binaural/HRTF, spatial radar |
 
@@ -83,7 +83,7 @@ gcc -Iinclude ctest/test.c target/release/libunderpressure.a -lpthread -ldl -lm 
 CLI:
 
 ```sh
-upa encode in.wav out.upa [--level fast|default|max] [--root pair:0,1] [--spatial in.spatial.json] [--preset "bed=0-7;objects=8-11"] [--threads N]
+upa encode in.wav out.upa [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial in.spatial.json] [--preset "bed=0-7;objects=8-11"] [--threads N]
 upa decode in.upa out.wav --channels root|all|0-7|preset:bed
 upa verify in.wav in.upa [--channels root] [--spatial in.spatial.json]
 upa info in.upa
@@ -126,7 +126,7 @@ node test_node.js ../docs/underpressure-simd.wasm '[{"upa":"…","wav":"…","js
 ```c
 #include "underpressure.h"   // link target/release/libunderpressure.a -lpthread -ldl -lm
 
-upa_encode_file_level("in.wav", "out.upa", "in.spatial.json" /* or NULL */, UPA_LEVEL_DEFAULT, 0, 1 /* pair root; -1,-1 = downmix */);
+upa_encode_file_level("in.wav", "out.upa", "in.spatial.json" /* or NULL */, UPA_LEVEL_DEFAULT, 0, 1 /* pair root; UPA_ROOT_AUTO (-1) = auto (stereo -> pair 0,1, else downmix); UPA_ROOT_DOWNMIX (-2) = force downmix */);
 /* upa_encode_file(in, out, json, frame_ms, root_a, root_b) is kept and encodes at the default level */
 
 UpaReader *r = upa_open("out.upa");

@@ -85,8 +85,22 @@ impl Header {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum RootMode { Downmix, Pair(u16, u16) }
+/// Level 1 stereo root selection.
+/// - Auto (default): 2-channel input -> Pair(0, 1) (the stereo signal IS the root; no redundant Level 2 branches);
+///   mono and >2-channel input -> Downmix (unchanged v1.x behaviour).
+/// - Downmix: an encoder-side stereo downmix is the root and every master channel is its own Level 2 branch.
+/// - Pair(a, b): master channels a and b are the root; the other channels are Level 2 branches.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum RootMode { #[default] Auto, Downmix, Pair(u16, u16) }
+impl RootMode {
+    /// Resolves Auto for a given channel count (never returns Auto).
+    pub fn resolve(&self, channels: usize) -> RootMode { match self { RootMode::Auto => if channels == 2 { RootMode::Pair(0, 1) } else { RootMode::Downmix }, m => m.clone() } }
+    /// Parses "auto", "downmix" or "pair:a,b".
+    pub fn parse(s: &str) -> Option<RootMode> {
+        match s.trim().to_ascii_lowercase().as_str() { "auto" | "" => Some(RootMode::Auto), "downmix" | "dm" => Some(RootMode::Downmix),
+            t => { let (a, b) = t.strip_prefix("pair:")?.split_once(',')?; Some(RootMode::Pair(a.trim().parse().ok()?, b.trim().parse().ok()?)) } }
+    }
+}
 /// Encoder speed/size level. Selects the LMS cascade presets searched per (branch, segment) chain and the frame geometry.
 /// - Fast:    LMS presets 1-5, 20 ms frames x 50 per 1 s segment
 /// - Default: LMS presets 1-6, 20 ms frames x 50 per 1 s segment (used when no level is given)
@@ -111,7 +125,7 @@ pub struct EncodeOptions { pub frame_ms: f64, pub seg_frames: u32, pub root: Roo
     /// Explicit LMS preset list (1..=8); overrides both the level and UPA_ST_PRESETS when Some.
     pub lms_presets: Option<Vec<u8>> }
 impl Default for EncodeOptions {
-    fn default() -> Self { EncodeOptions { frame_ms: 20.0, seg_frames: 50, root: RootMode::Downmix, root_pred: true, layout_az: None, spatial_json: None,
+    fn default() -> Self { EncodeOptions { frame_ms: 20.0, seg_frames: 50, root: RootMode::Auto, root_pred: true, layout_az: None, spatial_json: None,
         max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![], level: Level::Default, lms_presets: None } }
 }
 impl EncodeOptions {
@@ -186,7 +200,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let fs = ((sr as f64) * o.frame_ms / 1000.0).round().max(16.0) as usize;
     let seg = fs as u64 * o.seg_frames as u64; let nseg = ((total + seg - 1) / seg) as u32;
     let sp = match &o.spatial_json { Some(p) => Some(SpatialModel::build(&std::fs::read_to_string(p)?, nch)?), None => None };
-    let (root_mode, ra, rb) = match o.root { RootMode::Downmix => (ROOT_DOWNMIX, NONE16, NONE16),
+    let (root_mode, ra, rb) = match o.root.resolve(nch) { RootMode::Downmix | RootMode::Auto => (ROOT_DOWNMIX, NONE16, NONE16),
         RootMode::Pair(a, b) => { if a as usize >= nch || b as usize >= nch || a == b { return err("bad root pair"); } (ROOT_PAIR, a, b) } };
     let mut branches = vec![Branch { kind: BR_ROOT, level: 1, channel: NONE16, parent: NONE16, name: if root_mode == ROOT_PAIR { format!("L1 Stereo Root (ch{}+ch{})", ra, rb) } else { "L1 Stereo Root (downmix)".into() } }];
     let mut ch_branch = vec![0u16; nch];
