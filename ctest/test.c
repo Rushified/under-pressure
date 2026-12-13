@@ -39,5 +39,6 @@ int main(void) {
         printf("level %-7s bit-exact=%s bytes=%llu\n", ln[L], e ? "yes" : "NO", (unsigned long long)bq);
     }
     if (upa_encode_file_level("/tmp/upa_c_in.wav", "/tmp/upa_c_lv.upa", NULL, 7, -1, -1) == 0) { printf("bad level accepted\n"); return 1; }
-    return ok && lok && b_one < b_all ? 0 : 1;
+    /* v1.2.1: 3-channel input uses the front-pair root, so ch2 (root-predicted) reads root + ch2 == everything */
+    return ok && lok && b_one <= b_all && b_root < b_all ? 0 : 1;
 }
