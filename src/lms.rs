@@ -8,20 +8,34 @@ pub const PRESETS7: [&[(usize, u32, i16)]; 8] = [&[(16, 14, 16)], &[(32, 14, 6)]
 #[inline(always)] fn dot_s(w: &[i16], h: &[i16]) -> i32 { let mut s = 0i32; for k in 0..w.len() { s = s.wrapping_add(w[k] as i32 * h[k] as i32); } s }
 #[inline(always)] fn upd_s(w: &mut [i16], a: &[i16], neg: bool) { if neg { for k in 0..w.len() { w[k] = w[k].wrapping_sub(a[k]); } } else { for k in 0..w.len() { w[k] = w[k].wrapping_add(a[k]); } } }
 
-macro_rules! stage_loop { ($name:ident, $dot:path, $upd:path $(, #[$attr:meta])?) => {
+/// Fused sign-LMS step (v1.2.1 decode speed): w += s * a (s in {-1, 0, 1}, wrapping i16), then return the wrapping i32
+/// dot product of the *updated* weights with the next history window. One pass over the taps instead of two; identical
+/// arithmetic to a separate upd_s followed by dot_s, so the bitstream and every decoded sample are unchanged.
+#[inline(always)] fn fus_s(w: &mut [i16], a: &[i16], h: &[i16], s: i16) -> i32 {
+    let n = w.len(); let (a, h) = (&a[..n], &h[..n]); let mut acc = 0i32;
+    for k in 0..n { let v = w[k].wrapping_add(a[k].wrapping_mul(s)); w[k] = v; acc = acc.wrapping_add(v as i32 * h[k] as i32); } acc
+}
+
+macro_rules! stage_loop { ($name:ident, $dot:path, $upd:path, $fus:path $(, #[$attr:meta])?) => {
     $(#[$attr])? #[allow(unused_unsafe)]
     unsafe fn $name(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
-        for i in 0..inp.len() {
-            let p = (unsafe { $dot(w, &h[i..i + taps]) } >> sh) as i64;
+        let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        // acc = dot(weights after sample i-1's update, h[i..i + taps]); the update for sample i is fused with the dot for i + 1
+        let mut acc = unsafe { $dot(w, &h[0..taps]) };
+        for i in 0..n {
+            let p = (acc >> sh) as i64;
             let (x, e) = if undo { let e = inp[i]; (e.wrapping_add(p), e) } else { let x = inp[i]; (x, x.wrapping_sub(p)) };
             out[i] = if undo { x } else { e };
-            if e != 0 { unsafe { $upd(w, &a[i..i + taps], e < 0) } }
             h[i + taps] = sat(x); a[i + taps] = sgn(x) * mu;
+            if i + 1 < n { acc = unsafe { $fus(w, &a[i..i + taps], &h[i + 1..i + 1 + taps], sgn(e)) }; }
+            else if e != 0 { unsafe { $upd(w, &a[i..i + taps], e < 0) } }
         }
     } } }
 #[inline(always)] unsafe fn dot_sc(w: &[i16], h: &[i16]) -> i32 { dot_s(w, h) }
 #[inline(always)] unsafe fn upd_sc(w: &mut [i16], a: &[i16], neg: bool) { upd_s(w, a, neg) }
-stage_loop!(run_scalar, dot_sc, upd_sc);
+#[inline(always)] unsafe fn fus_sc(w: &mut [i16], a: &[i16], h: &[i16], s: i16) -> i32 { fus_s(w, a, h, s) }
+stage_loop!(run_scalar, dot_sc, upd_sc, fus_sc);
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -37,6 +51,31 @@ mod x86 {
         while k < n { let pw = w.as_mut_ptr().add(k) as *mut __m128i; let va = _mm_loadu_si128(a.as_ptr().add(k) as *const __m128i); let vw = _mm_loadu_si128(pw);
             _mm_storeu_si128(pw, if neg { _mm_sub_epi16(vw, va) } else { _mm_add_epi16(vw, va) }); k += 8; }
     }
+    #[inline(always)] pub unsafe fn fus_sse2(w: &mut [i16], a: &[i16], h: &[i16], s: i16) -> i32 {
+        let n = w.len(); if n % 8 != 0 || a.len() < n || h.len() < n { return super::fus_s(w, a, h, s); }
+        let vs = _mm_set1_epi16(s); let mut acc = _mm_setzero_si128(); let mut k = 0;
+        while k < n { let pw = w.as_mut_ptr().add(k) as *mut __m128i;
+            let vw = _mm_add_epi16(_mm_loadu_si128(pw), _mm_mullo_epi16(_mm_loadu_si128(a.as_ptr().add(k) as *const __m128i), vs)); _mm_storeu_si128(pw, vw);
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(vw, _mm_loadu_si128(h.as_ptr().add(k) as *const __m128i))); k += 8; }
+        let t = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4e)); let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xb1)); _mm_cvtsi128_si32(t)
+    }
+    /// AVX2 fused update + dot, two independent accumulators; _mm256_sign_epi16 gives -a / 0 / a exactly (wrapping on -32768).
+    #[inline(always)] pub unsafe fn fus_avx2(w: &mut [i16], a: &[i16], h: &[i16], s: i16) -> i32 {
+        let n = w.len(); if n % 16 != 0 || a.len() < n || h.len() < n { return fus_sse2(w, a, h, s); }
+        let vs = _mm256_set1_epi16(s); let (mut c0, mut c1) = (_mm256_setzero_si256(), _mm256_setzero_si256()); let mut k = 0;
+        let (pw, pa, ph) = (w.as_mut_ptr(), a.as_ptr(), h.as_ptr());
+        while k + 32 <= n {
+            let w0 = _mm256_add_epi16(_mm256_loadu_si256(pw.add(k) as *const __m256i), _mm256_sign_epi16(_mm256_loadu_si256(pa.add(k) as *const __m256i), vs));
+            let w1 = _mm256_add_epi16(_mm256_loadu_si256(pw.add(k + 16) as *const __m256i), _mm256_sign_epi16(_mm256_loadu_si256(pa.add(k + 16) as *const __m256i), vs));
+            _mm256_storeu_si256(pw.add(k) as *mut __m256i, w0); _mm256_storeu_si256(pw.add(k + 16) as *mut __m256i, w1);
+            c0 = _mm256_add_epi32(c0, _mm256_madd_epi16(w0, _mm256_loadu_si256(ph.add(k) as *const __m256i)));
+            c1 = _mm256_add_epi32(c1, _mm256_madd_epi16(w1, _mm256_loadu_si256(ph.add(k + 16) as *const __m256i))); k += 32; }
+        if k < n { let w0 = _mm256_add_epi16(_mm256_loadu_si256(pw.add(k) as *const __m256i), _mm256_sign_epi16(_mm256_loadu_si256(pa.add(k) as *const __m256i), vs));
+            _mm256_storeu_si256(pw.add(k) as *mut __m256i, w0); c0 = _mm256_add_epi32(c0, _mm256_madd_epi16(w0, _mm256_loadu_si256(ph.add(k) as *const __m256i))); }
+        let acc = _mm256_add_epi32(c0, c1);
+        let t = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+        let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0x4e)); let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xb1)); _mm_cvtsi128_si32(t)
+    }
     #[inline(always)] pub unsafe fn dot_avx2(w: &[i16], h: &[i16]) -> i32 {
         let n = w.len(); if n % 16 != 0 { return dot_sse2(w, h); }
         let mut acc = _mm256_setzero_si256(); let mut k = 0;
@@ -50,8 +89,8 @@ mod x86 {
             _mm256_storeu_si256(pw, if neg { _mm256_sub_epi16(vw, va) } else { _mm256_add_epi16(vw, va) }); k += 16; }
     }
 }
-#[cfg(target_arch = "x86_64")] stage_loop!(run_sse2, x86::dot_sse2, x86::upd_sse2);
-#[cfg(target_arch = "x86_64")] stage_loop!(run_avx2, x86::dot_avx2, x86::upd_avx2, #[target_feature(enable = "avx2")]);
+#[cfg(target_arch = "x86_64")] stage_loop!(run_sse2, x86::dot_sse2, x86::upd_sse2, x86::fus_sse2);
+#[cfg(target_arch = "x86_64")] stage_loop!(run_avx2, x86::dot_avx2, x86::upd_avx2, x86::fus_avx2, #[target_feature(enable = "avx2")]);
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wsimd {
@@ -62,13 +101,21 @@ mod wsimd {
         while k < n { acc = i32x4_add(acc, i32x4_dot_i16x8(v128_load(w.as_ptr().add(k) as *const v128), v128_load(h.as_ptr().add(k) as *const v128))); k += 8; }
         i32x4_extract_lane::<0>(acc).wrapping_add(i32x4_extract_lane::<1>(acc)).wrapping_add(i32x4_extract_lane::<2>(acc)).wrapping_add(i32x4_extract_lane::<3>(acc))
     }
+    #[inline(always)] pub unsafe fn fus(w: &mut [i16], a: &[i16], h: &[i16], s: i16) -> i32 {
+        let n = w.len(); if n % 8 != 0 || a.len() < n || h.len() < n { return super::fus_s(w, a, h, s); }
+        let vs = i16x8_splat(s); let mut acc = i32x4_splat(0); let mut k = 0;
+        while k < n { let pw = w.as_mut_ptr().add(k) as *mut v128;
+            let vw = i16x8_add(v128_load(pw), i16x8_mul(v128_load(a.as_ptr().add(k) as *const v128), vs)); v128_store(pw, vw);
+            acc = i32x4_add(acc, i32x4_dot_i16x8(vw, v128_load(h.as_ptr().add(k) as *const v128))); k += 8; }
+        i32x4_extract_lane::<0>(acc).wrapping_add(i32x4_extract_lane::<1>(acc)).wrapping_add(i32x4_extract_lane::<2>(acc)).wrapping_add(i32x4_extract_lane::<3>(acc))
+    }
     #[inline(always)] pub unsafe fn upd(w: &mut [i16], a: &[i16], neg: bool) {
         let n = w.len(); if n % 8 != 0 { return super::upd_s(w, a, neg); } let mut k = 0;
         while k < n { let pw = w.as_mut_ptr().add(k) as *mut v128; let va = v128_load(a.as_ptr().add(k) as *const v128); let vw = v128_load(pw);
             v128_store(pw, if neg { i16x8_sub(vw, va) } else { i16x8_add(vw, va) }); k += 8; }
     }
 }
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] stage_loop!(run_wasm, wsimd::dot, wsimd::upd);
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] stage_loop!(run_wasm, wsimd::dot, wsimd::upd, wsimd::fus);
 
 /// Dispatch one stage run to the widest exact kernel available.
 fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {

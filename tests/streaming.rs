@@ -33,6 +33,7 @@ fn reference(p: &str, sel: &[Sel]) -> Vec<u8> {
 }
 fn sels(nch: i32) -> Vec<(String, Vec<i32>)> {
     vec![("all".into(), (0..nch).collect()), ("root".into(), vec![-1]), ("subset 3,1".into(), vec![3, 1]), ("root+4".into(), vec![-1, 4]), ("ch0".into(), vec![0])]
+        .into_iter().filter(|(_, v)| v.iter().all(|&c| c < nch)).collect() // stereo / mono samples have no ch3 / ch4
 }
 fn check_file(p: &str) {
     let bytes = std::fs::read(p).unwrap(); let fsize = bytes.len() as u64;

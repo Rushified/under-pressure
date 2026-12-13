@@ -27,13 +27,15 @@ fn seeds() -> Vec<Vec<u8>> {
     };
     enc("stereo", 2, false, &|_| {});
     enc("dm6", 6, false, &|o| { o.frame_ms = 5.0; o.seg_frames = 100; o.root = RootMode::Downmix; });
-    enc("pair6", 6, false, &|_| {});
+    enc("pair6", 6, false, &|_| {}); // Auto resolves 3..=8 channels to the front-pair root
+    // v1.2.1: explicit front-pair (pair:0,1) 5.1 seed, pinned so it stays a ch0+ch1 root even if Auto ever changes
+    enc("fp51", 6, false, &|o| { o.root = RootMode::Pair(0, 1); });
     enc("f32", 4, true, &|_| {});
     let mut j = String::from("{\"metadata_frame_rate_hz\":50,\"frames\":60,\"objects\":[{\"channel\":2,\"cls\":\"x\",\"azimuth_deg\":[");
     for t in 0..60 { if t > 0 { j.push(','); } j.push_str(&spatial::fmt_num(t * 30, 2, 1)); } j.push_str("]}]}");
     let jp = tmp("sp.json"); std::fs::write(&jp, &j).unwrap();
     enc("spatial", 4, false, &|o| { o.spatial_json = Some(jp.clone()); });
-    // v1.2 seeds: native 16-bit stereo, 16-bit mono root, 16-in-24 5.1 (wasted-LSB frames + downmix root)
+    // v1.2 seeds: native 16-bit stereo, 16-bit mono root, 16-in-24 5.1 (wasted-LSB frames + front-pair root via Auto)
     for (name, nch, bits) in [("s16", 2u16, 16u16), ("m16", 1, 16), ("p6", 6, 1624)] {
         let w = tmp(&format!("{}.wav", name)); let p = tmp(&format!("{}.upa", name)); write_wav_b(&w, nch, 44100, false, bits, 44100 + 3000, nch as u64 * 5 + 3);
         let mut o = EncodeOptions::default(); o.threads = 2; encode_file(&w, &p, &o).unwrap(); v.push(std::fs::read(&p).unwrap());

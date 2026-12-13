@@ -19,9 +19,18 @@ impl<'a> BitReader<'a> {
     pub fn get(&mut self, bits: u32) -> Result<u64> {
         if bits == 0 { return Ok(0); }
         if bits > 32 { let lo = self.get(32)?; let hi = self.get(bits - 32)?; return Ok(lo | (hi << 32)); }
-        while self.n < bits {
-            let b = *self.d.get(self.pos).ok_or_else(|| UpaError("bitstream overrun".into()))?;
-            self.acc |= (b as u64) << self.n; self.n += 8; self.pos += 1;
+        if self.n < bits {
+            // v1.2.1 decode speed: bulk refill from one unaligned 8-byte load. Bits above the new count are the exact bytes that
+            // follow, so OR-ing them again on the next refill is idempotent; the byte-wise path below keeps the overrun error.
+            if let Some(c) = self.d.get(self.pos..self.pos + 8) {
+                let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                self.acc |= w << self.n; let take = (63 - self.n) >> 3; self.pos += take as usize; self.n += take << 3;
+            } else {
+                while self.n < bits {
+                    let b = *self.d.get(self.pos).ok_or_else(|| UpaError("bitstream overrun".into()))?;
+                    self.acc |= (b as u64) << self.n; self.n += 8; self.pos += 1;
+                }
+            }
         }
         let v = self.acc & ((1u64 << bits) - 1); self.acc >>= bits; self.n -= bits; Ok(v)
     }
