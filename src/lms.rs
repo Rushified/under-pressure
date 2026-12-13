@@ -2,7 +2,15 @@
 //! the dot product is a wrapping i32 sum of i16 x i16 products (pmaddwd / i32x4.dot_i16x8_s semantics), so SSE2, AVX2,
 //! WASM SIMD128 and scalar builds are bit-identical. One contiguous history slice per stage, no per-sample copies.
 /// (taps, shift, mu) per stage, applied in order on the LPC residual.
-pub const PRESETS7: [&[(usize, u32, i16)]; 8] = [&[(16, 14, 16)], &[(32, 14, 6)], &[(32, 14, 6), (16, 14, 24)], &[(256, 14, 1), (16, 14, 16)], &[(8, 14, 48)], &[(256, 14, 1), (32, 14, 6), (4, 14, 64)], &[(512, 14, 1), (32, 14, 6), (4, 14, 64)], &[(1024, 15, 1), (256, 14, 1), (16, 14, 16)]];
+pub const PRESETS7: [&[(usize, u32, i16)]; 15] = [&[(16, 14, 16)], &[(32, 14, 6)], &[(32, 14, 6), (16, 14, 24)], &[(256, 14, 1), (16, 14, 16)], &[(8, 14, 48)], &[(256, 14, 1), (32, 14, 6), (4, 14, 64)], &[(512, 14, 1), (32, 14, 6), (4, 14, 64)], &[(1024, 15, 1), (256, 14, 1), (16, 14, 16)],
+    // v2.3.1 round 3 (profile 0x04 only; 0x01-0x03 files use 1-8): deeper / finer cascades
+    &[(256, 14, 1), (32, 14, 6), (16, 14, 16), (4, 14, 64)],
+    &[(1024, 15, 1), (256, 14, 1), (32, 14, 6), (16, 14, 16), (2, 14, 96)],
+    &[(2048, 16, 1), (256, 14, 1), (16, 14, 16)],
+    &[(32, 14, 6), (16, 14, 24), (8, 14, 48), (2, 14, 96)],
+    &[(512, 14, 1), (128, 14, 2), (16, 14, 16), (4, 14, 64)],
+    &[(1024, 15, 1), (64, 14, 4), (8, 14, 48)],
+    &[(16, 13, 16), (256, 14, 1), (32, 14, 6)]];
 #[inline(always)] fn sat(v: i64) -> i16 { v.clamp(-32768, 32767) as i16 }
 #[inline(always)] fn sgn(v: i64) -> i16 { (v > 0) as i16 - (v < 0) as i16 }
 #[inline(always)] fn dot_s(w: &[i16], h: &[i16]) -> i32 { let mut s = 0i32; for k in 0..w.len() { s = s.wrapping_add(w[k] as i32 * h[k] as i32); } s }

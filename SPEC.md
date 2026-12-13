@@ -105,7 +105,7 @@ warm-up uses the available history) → root add `x[i] += (cc · root_sel[i]) >>
 
 ### 5.3 Mode 8 (stateful chain frame)
 `[8][flags][sel][cc?][order shift width coefs]?[r | k<<4][mean uv]?[table]?[uv rans_len][rans][raw bits]`.
-flags: b0 reuse previous coefficients, b1 reuse previous rANS table, b2 continue the adaptive-scale accumulator, b3 must be 0,
+flags: b0 reuse previous coefficients, b1 reuse previous rANS table, b2 continue the adaptive-scale accumulator, b3 JX cross FIR (profile 0x04 only, §8.2; must be 0 in 0x01–0x03),
 b4–7 LMS preset (0 = none; 1–8 = `PRESETS7`, state carried across frames). The LPC history (last 32 samples, and the root
 history for sel > 0) is carried across frames of the chain. Any non-mode-8 frame resets the carried coefficient/table/adapt/LMS state.
 
@@ -155,3 +155,9 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
   `r * 2^(127 - emax)` (left shift, capped at 40) or `r >> (emax - 127)`, per (branch, segment) emax.
 * Encoder: the stereo mode is probe-coded (v1.3.1 search, run on the pre-shifted signal); max fully codes probe + estimate modes and
   every frame geometry {170.7, 85.3, 20} ms, with the plans running concurrently.
+
+### 8.2 Round 3 additions (still profile 0x04)
+* **LMS presets 9–15.** `lms::PRESETS7` gains seven deeper/finer cascades (indices 9–15, e.g. 2048/1024-tap Q15–Q16 first stages); mode-8 b4–7 may now be 1–15. Files of profile 0x01–0x03 only use 1–8.
+* **JX joint cross-channel predictor (mode-8 b3).** Only in a frame that has a root (an L2 channel, or root substream B with xpred). When b3 is set, b0 must be 0 and sel must be 0. After the own coefficients come `xsel u8` (1 = root L/A, 2 = root R), `K u8` (1–32) and `pack_coefs(K)` cross coefficients d. Using the frame's shift `sh`, the signal is restored as
+  `x[i] = res[i] + ((Σ_{j<p} c[j]·x[i−1−j] + Σ_{j<K} d[j]·a[i−j]) >> sh)`, where `a` is the selected root channel (its current sample is included). Lags reaching before the frame use the carried 32-sample histories (own LPC history and the root tail). A lag before the start of the chain is skipped. The sum wraps as i64, and the LMS cascade is undone first, as for normal frames. The coefficients become the "previous coefficients" for b0.
+* Encoder (not normative): per frame, the encoder solves own lags 1..p (p = clamp(LPC order, 8, 32)) jointly with K = 16 root lags by least squares, quantizes them at Q(sh) with max |coef| ≤ 2^14, and keeps them when the estimated cost plus side info beats the selector/gain path. When JX is on, all four stereo pairings are coded with the xpred variant. `UPA_JX_TAPS=0` disables JX, and `UPA_JX_TAPS=n` sets K.

@@ -482,7 +482,8 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
     }
     // pass 1: per-frame LPC choice, warm-history residual, coefficient reuse
     let mut ctx = Ctx::default(); let mut e1: Vec<i64> = Vec::with_capacity(n);
-    let mut meta: Vec<(u8, i64, Option<(Vec<i32>, u32)>)> = Vec::with_capacity(nfr);
+    let mut meta: Vec<(u8, i64, Option<(Vec<i32>, u32)>, Option<(u8, Vec<i32>)>)> = Vec::with_capacity(nfr);
+    let jx_taps = jx_taps();
     for k in 0..nfr {
         let a = k * fs; let e = (a + fs).min(n); let xf = &x[a..e]; let rf = rs(a, e);
         let pr = choose(xf, rf, window, mo);
@@ -492,7 +493,22 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
         if let Some((pc, psh)) = &ctx.coefs { let rp = residual_w(&hs, &sig, pc, *psh);
             if cost_est(&rp) <= cost_est(&res) + pr.co.len() as u64 * coef_width(&pr.co) as u64 + 24 { res = rp; own = None; } }
         if let Some(o) = &own { ctx.coefs = Some(o.clone()); }
-        meta.push((pr.sel, pr.cc, own)); e1.extend(res); ctx.push_hist(xf, rf);
+        // v2.3.1 round 3 (0x04): joint own-LPC + cross-channel FIR ("JX"). Least-squares solve of own lags 1..p together with
+        // the root/partner channel's lags 0..K-1 (current sample included), kept when it beats the per-frame selector/gain path.
+        let (mut sel, mut cc, mut xinfo) = (pr.sel, pr.cc, None);
+        if let (Some(r), true) = (rf, jx_taps > 0) {
+            let cur = cost_est(&res) + own.as_ref().map_or(0, |(c, _)| c.len() as u64 * coef_width(c) as u64 + 16);
+            let mut best: Option<(u64, Vec<i64>, Vec<i32>, u32, u8, Vec<i32>)> = None;
+            let nx = if std::ptr::eq(r[0].as_ptr(), r[1].as_ptr()) { 1 } else { 2 };
+            let p = pr.co.len().clamp(8, 32);
+            for xs in 0..nx { let ah = &ctx.rh[xs];
+                if let Some((co2, d2, sh2)) = solve_joint(&ctx.hist, xf, ah, r[xs], p, jx_taps) {
+                    let res2 = residual_jx(&ctx.hist, xf, &co2, sh2, ah, r[xs], &d2);
+                    let c2 = cost_est(&res2) + co2.len() as u64 * coef_width(&co2) as u64 + d2.len() as u64 * coef_width(&d2) as u64 + 40;
+                    if c2 < cur && best.as_ref().map_or(true, |b| c2 < b.0) { best = Some((c2, res2, co2, sh2, xs as u8 + 1, d2)); } } }
+            if let Some((_, r2, co2, sh2, xs, d2)) = best { res = r2; own = Some((co2.clone(), sh2)); ctx.coefs = Some((co2, sh2)); sel = 0; cc = 0; xinfo = Some((xs, d2)); }
+        }
+        meta.push((sel, cc, own, xinfo)); e1.extend(res); ctx.push_hist(xf, rf);
     }
     // pass 2: one continuous LMS cascade over the whole segment (== frame-by-frame with carried state)
     let mut best: (u64, u8, Vec<i64>) = (cost_est(&e1), 0, Vec::new());
@@ -511,15 +527,16 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
     for k in 0..nfr {
         let a = k * fs; let e = (a + fs).min(n);
         let us: Vec<u64> = e2[a..e].iter().map(|&v| zz(v)).collect(); if stats_on() { residual_stats(&us); }
-        let (sel, cc, own) = &meta[k];
+        let (sel, cc, own, xinfo) = &meta[k];
         let (a0, carry, mean) = match ast { Some(s) => (s, true, 0), None => { let m = (us.iter().map(|&u| u.min(1 << 40)).sum::<u64>() / us.len().max(1) as u64).min((1 << 40) - 1); (m << 4, false, m) } };
         let (r, kk) = adapt_search_raw(&us, a0); let (vs, ss, afin) = adapt_split_raw(&us, r, kk, a0);
         let (lo, qs, cnt) = qtable(&vs); let fo = freqs(lo, &qs);
         let own_bits = table_cost(&cnt, &fo).unwrap_or(f64::MAX) + 8.0 * table_bytes(&qs) as f64;
         let reuse_t = tab.as_ref().and_then(|f| table_cost(&cnt, f)).map_or(false, |b| b < own_bits);
-        let flags = (own.is_none() as u8) | ((reuse_t as u8) << 1) | ((carry as u8) << 2) | (preset << 4);
+        let flags = (own.is_none() as u8) | ((reuse_t as u8) << 1) | ((carry as u8) << 2) | ((xinfo.is_some() as u8) << 3) | (preset << 4);
         let mut o = vec![8u8, flags, *sel]; if *sel > 0 { put_uv(&mut o, zz(*cc)); }
         if let Some((co, sh)) = own { o.push(co.len() as u8); if !co.is_empty() { o.push(*sh as u8); pack_coefs(&mut o, co); } }
+        if let Some((xs, d2)) = xinfo { o.push(*xs); o.push(d2.len() as u8); pack_coefs(&mut o, d2); }
         o.push((r | (kk << 4)) as u8); if !carry { put_uv(&mut o, mean); }
         if !reuse_t { write_table(&mut o, lo, &qs); tab = Some(fo); }
         rans_encode(&vs, tab.as_ref().unwrap(), &mut o);
@@ -530,12 +547,14 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
 }
 fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Result<Vec<i64>> {
     let mut pos = 1; let fl = byte(d, &mut pos)?; let preset = fl >> 4;
-    if fl & 8 != 0 || preset as usize > crate::lms::PRESETS7.len() { return err("bad stateful flags"); }
+    if preset as usize > crate::lms::PRESETS7.len() { return err("bad stateful flags"); } // b3 = JX cross FIR (0x04)
     let sel = byte(d, &mut pos)?; if sel > 2 { return err("bad root selector"); }
     let cc = if sel > 0 { unzz(get_uv(d, &mut pos)?) } else { 0 };
     let (co, sh) = if fl & 1 != 0 { ctx.coefs.clone().ok_or_else(|| UpaError("no coefs to reuse".into()))? } else {
         let order = byte(d, &mut pos)? as usize; if order > 32 { return err("bad order"); }
         if order == 0 { (vec![], 0) } else { let sh = byte(d, &mut pos)? as u32; if sh > 30 { return err("bad shift"); } (unpack_coefs(d, &mut pos, order)?, sh) } };
+    let jx = if fl & 8 != 0 { if fl & 1 != 0 || sel != 0 { return err("bad JX frame"); } let xs = byte(d, &mut pos)?; let k = byte(d, &mut pos)? as usize;
+        if xs == 0 || xs > 2 || k == 0 || k > 32 { return err("bad JX params"); } Some((xs, unpack_coefs(d, &mut pos, k)?)) } else { None };
     let p = byte(d, &mut pos)? as u32; let (r, k) = (p & 15, p >> 4); if r == 0 || r > 12 { return err("bad adapt param"); }
     let a0 = if fl & 4 != 0 { ctx.adapt.ok_or_else(|| UpaError("no adapt state".into()))? } else { let m = get_uv(d, &mut pos)?; if m >= 1 << 40 { return err("bad adapt mean"); } m << 4 };
     let f = if fl & 2 != 0 { ctx.table.clone().ok_or_else(|| UpaError("no table to reuse".into()))? } else { read_table(d, &mut pos)? };
@@ -549,7 +568,8 @@ fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Re
         let states = &mut ctx.lms.as_mut().unwrap().1; let mut o = vec![0i64; n];
         for (i, &(kk, shh, mu)) in st.iter().enumerate().rev() { crate::lms::stage_st(&t, &mut o, kk, shh, mu, true, &mut states[i]); std::mem::swap(&mut t, &mut o); }
     } else { ctx.lms = None; }
-    let hs = sig_hist(ctx, sel, cc); let sig = restore_w(&hs, &t, &co, sh);
+    let sig = if let Some((xs, xd)) = &jx { let rt = root.ok_or_else(|| UpaError("JX frame needs root".into()))?; let rr = rt[(*xs - 1) as usize]; if rr.len() != n { return err("root length"); }
+        restore_jx(&ctx.hist, &t, &co, sh, &ctx.rh[(*xs - 1) as usize], rr, xd) } else { let hs = sig_hist(ctx, sel, cc); restore_w(&hs, &t, &co, sh) };
     let x = if sel > 0 { let rt = root.ok_or_else(|| UpaError("frame needs root".into()))?; let rr = rt[(sel - 1) as usize]; if rr.len() != n { return err("root length"); }
         (0..n).map(|i| sig[i].wrapping_add(cc.wrapping_mul(rr[i]) >> 14)).collect() } else { sig };
     ctx.push_hist(&x, root); Ok(x)
@@ -592,6 +612,8 @@ pub fn encode_root_chain_t(l: &[i64], r: &[i64], fs: usize, window: &[f64], mo: 
     let sz = |v: &Vec<Vec<u8>>| v.iter().map(|f| f.len()).sum::<usize>();
     let probe_mode = || { let z = crate::par::par_map(4, threads, |i| sz(&encode_chain(sigs[i], None, fs, window, mo.min(8), &[]))); best_of(&z) };
     let cands: Vec<u8> = match exact { 0 => vec![est_mode()], 1 => vec![probe_mode()], 2 => { let (a, b) = (probe_mode(), est_mode()); if a == b { vec![a] } else { vec![a, b] } }, _ => vec![0, 1, 2, 3] };
+    // v2.3.1 R3: plain-size probes ignore how well B|A codes under JX (e.g. #69: 68.9% -> 66.5%), so with JX every pairing is coded.
+    let cands = if xpred && jx_taps() > 0 && std::env::var_os("UPA_STEREO_SEARCH").is_none() { vec![0, 1, 2, 3] } else { cands };
     // jobs: plain substreams needed by the candidates, plus (xpred) B-from-A variants; all coded concurrently
     let mut jobs: Vec<(usize, Option<usize>)> = vec![];
     for &md in &cands { let (x, y) = pair(md); for j in [(x, None), (y, None)] { if !jobs.contains(&j) { jobs.push(j); } } if xpred { let j = (y, Some(x)); if !jobs.contains(&j) { jobs.push(j); } } }
@@ -684,4 +706,44 @@ pub fn decode_float_frame_ctx_r(d: &[u8], n: usize, ctx: &mut Ctx, root: Option<
             out.push(((neg as u32) << 31) | ((emax - dd) << 23) | (m & 0x7fffff)); }
     }
     Ok(out)
+}
+
+/// JX cross taps (UPA_JX_TAPS, default 16; 0 disables).
+pub fn jx_taps() -> usize { static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *T.get_or_init(|| std::env::var("UPA_JX_TAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(16).min(32)) }
+#[inline] fn jx_pred(b: &[i64], idx: usize, co: &[i32], ab: &[i64], aidx: usize, d: &[i32]) -> i64 {
+    let mut s = 0i64; let m = co.len().min(idx); for j in 0..m { s = s.wrapping_add((co[j] as i64).wrapping_mul(b[idx - 1 - j])); }
+    let ma = d.len().min(aidx + 1); for j in 0..ma { s = s.wrapping_add((d[j] as i64).wrapping_mul(ab[aidx - j])); } s
+}
+/// Residual of the joint predictor: x[i] - ((sum co[j] x[i-1-j] + sum d[j] aux[i-j]) >> sh); h / ah = carried histories.
+pub fn residual_jx(h: &[i64], x: &[i64], co: &[i32], sh: u32, ah: &[i64], aux: &[i64], d: &[i32]) -> Vec<i64> {
+    let mut b = Vec::with_capacity(h.len() + x.len()); b.extend_from_slice(h); b.extend_from_slice(x);
+    let mut ab = Vec::with_capacity(ah.len() + aux.len()); ab.extend_from_slice(ah); ab.extend_from_slice(aux);
+    (0..x.len()).map(|i| x[i].wrapping_sub(jx_pred(&b, h.len() + i, co, &ab, ah.len() + i, d) >> sh)).collect()
+}
+pub fn restore_jx(h: &[i64], res: &[i64], co: &[i32], sh: u32, ah: &[i64], aux: &[i64], d: &[i32]) -> Vec<i64> {
+    let mut b = Vec::with_capacity(h.len() + res.len()); b.extend_from_slice(h);
+    let mut ab = Vec::with_capacity(ah.len() + aux.len()); ab.extend_from_slice(ah); ab.extend_from_slice(aux);
+    for i in 0..res.len() { let p = jx_pred(&b, h.len() + i, co, &ab, ah.len() + i, d) >> sh; b.push(res[i].wrapping_add(p)); }
+    b.split_off(h.len())
+}
+/// Least-squares joint solve (normal equations + Cholesky, tiny ridge) of own lags 1..p and aux lags 0..k-1; Q(sh) integer coefs.
+fn solve_joint(h: &[i64], x: &[i64], ah: &[i64], aux: &[i64], p: usize, k: usize) -> Option<(Vec<i32>, Vec<i32>, u32)> {
+    let n = x.len(); if n < 4 * (p + k) { return None; }
+    let d = p + k; let mut g = vec![0f64; d * d]; let mut hv = vec![0f64; d]; let mut f = vec![0f64; d];
+    let mut b: Vec<f64> = h.iter().chain(x.iter()).map(|&v| v as f64).collect(); let hl = h.len();
+    let ab: Vec<f64> = ah.iter().chain(aux.iter()).map(|&v| v as f64).collect(); let al = ah.len();
+    let start = (p.saturating_sub(hl)).max((k - 1).saturating_sub(al));
+    for i in start..n { let idx = hl + i; let aidx = al + i;
+        for j in 0..p { f[j] = b[idx - 1 - j]; } for j in 0..k { f[p + j] = ab[aidx - j]; }
+        let y = b[idx];
+        for a in 0..d { let fa = f[a]; if fa == 0.0 { continue; } hv[a] += fa * y; let row = &mut g[a * d..a * d + d]; for c in 0..=a { row[c] += fa * f[c]; } } }
+    for a in 0..d { for c in 0..a { g[c * d + a] = g[a * d + c]; } }
+    let tr: f64 = (0..d).map(|a| g[a * d + a]).sum::<f64>() / d as f64; if tr <= 0.0 { return None; }
+    for a in 0..d { g[a * d + a] += tr * 1e-9 + 1e-9; }
+    b.clear();
+    let w = cholesky_solve(&mut g, &hv, d)?;
+    let m = w.iter().fold(0f64, |a, &v| a.max(v.abs())); if !m.is_finite() || m == 0.0 { return None; }
+    let sh = ((16384.0 / m).log2().floor() as i32).clamp(0, 24) as u32; let q = (1u64 << sh) as f64;
+    let co: Vec<i32> = w[..p].iter().map(|&v| (v * q).round() as i32).collect(); let dd: Vec<i32> = w[p..].iter().map(|&v| (v * q).round() as i32).collect();
+    Some((co, dd, sh))
 }
