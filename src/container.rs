@@ -245,6 +245,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         match (pick(30.0), pick(-30.0)) { (Some(a), Some(b)) if a != b => Some((a, b)), _ => Some((0, 1)) } } None => None };
     // v2.3.1 R4: JX only where R3 measured a gain (16-bit, float, and 24-bit at max only; never mono); fast/default try fewer pairings.
     crate::frame::JX_ON.store(nch > 1 && (info.float || info.bits != 24 || o.level == Level::Max), std::sync::atomic::Ordering::Relaxed);
+    crate::frame::JX_STRIDE.store(if o.level == Level::Max { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     crate::frame::JX_PAIRS.store(if o.level == Level::Max { 0xF } else { FAST_JX_PAIRS }, std::sync::atomic::Ordering::Relaxed);
     let plans = o.plans(info.bits, info.float, nch, bed_pair);
     if plans.len() == 1 { let mut st = encode_file_raw(inp, outp, &plans[0])?; st.secs = clock() - t0; return Ok(st); }

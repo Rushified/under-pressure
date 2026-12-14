@@ -805,7 +805,7 @@ fn solve_joint(h: &[i64], x: &[i64], aux: &[(&[i64], &[i64])], p: usize, k: usiz
     let b: Vec<f64> = h.iter().chain(x.iter()).map(|&v| v as f64).collect(); let hl = h.len();
     let abs: Vec<(Vec<f64>, usize)> = aux.iter().map(|(ah, a)| (ah.iter().chain(a.iter()).map(|&v| v as f64).collect(), ah.len())).collect();
     let start = abs.iter().fold(p.saturating_sub(hl), |m, (_, al)| m.max((k - 1).saturating_sub(*al)));
-    for i in start..n { let idx = hl + i;
+    let stride = jx_stride(); for i in (start..n).step_by(stride) { let idx = hl + i;
         for j in 0..p { f[j] = b[idx - 1 - j]; } for (q, (ab, al)) in abs.iter().enumerate() { let aidx = al + i; for j in 0..k { f[p + q * k + j] = ab[aidx - j]; } }
         let y = b[idx];
         for a in 0..d { let fa = f[a]; if fa == 0.0 { continue; } hv[a] += fa * y; let row = &mut g[a * d..a * d + d]; for c in 0..=a { row[c] += fa * f[c]; } } }
@@ -819,3 +819,7 @@ fn solve_joint(h: &[i64], x: &[i64], aux: &[(&[i64], &[i64])], p: usize, k: usiz
     let ds: Vec<Vec<i32>> = (0..na).map(|a| w[p + a * k..p + (a + 1) * k].iter().map(|&v| (v * q).round() as i32).collect()).collect();
     Some((co, ds, sh))
 }
+
+/// R6: sample stride of the JX least-squares fit (encoder-only; the container uses 2 for fast/default, 1 for max; UPA_JX_STRIDE overrides).
+pub static JX_STRIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+pub fn jx_stride() -> usize { match std::env::var("UPA_JX_STRIDE").ok().and_then(|v| v.parse::<usize>().ok()) { Some(v) => v.clamp(1, 16), None => JX_STRIDE.load(std::sync::atomic::Ordering::Relaxed).max(1) } }

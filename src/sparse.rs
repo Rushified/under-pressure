@@ -1,13 +1,13 @@
 //! v2.3.1 round 6 (profile 0x04): sparse-value frame mode 12 for material with few distinct sample values (clipped,
 //! synthetic or heavily quantised signals). Samples are mapped to indices into a sorted value table and coded with an
-//! adaptive binary range coder (LZMA-style, 11-bit probabilities, shift-5 adaptation): a "same as previous index" flag
+//! adaptive binary range coder (LZMA-style, 11-bit probabilities, shift-3 adaptation): a "same as previous index" flag
 //! (context: the last two flags), then, if different, the index as a binary tree whose context is the previous index's
 //! top 8 bits. The model state is carried across the frames of one chain; the range coder is flushed per frame.
 use crate::bits::{byte, get_uv, put_uv, unzz, zz};
 use crate::{err, Result};
 
 pub const MAX_VALUES: usize = 4096;
-const PB: u32 = 11; const ONE: u16 = 1 << PB; const MV: u32 = 5;
+const PB: u32 = 11; const ONE: u16 = 1 << PB; const MV: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct SpState { pub vals: Vec<i64>, bits: u32, tree: Vec<u16>, same: [u16; 4], prev: usize, hist2: usize }
