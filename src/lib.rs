@@ -5,6 +5,7 @@ pub mod entropy;
 pub mod lpc;
 pub mod frame;
 pub mod lms;
+pub mod sparse;
 pub mod wav;
 pub mod json;
 pub mod spatial;

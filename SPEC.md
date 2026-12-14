@@ -169,5 +169,13 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
 ### 8.4 Round 5 additions (still profile 0x04)
 * **Magnitude-adaptive LMS stages (mu < 0).** A `PRESETS7` stage with negative mu uses m = −mu. The adapt value stored for each new history sample x is sgn(x)·m·s, where s = 4 if |x| > 3·avg, 2 if |x| > ⌊4·avg/3⌋, 1 if x ≠ 0, and 0 otherwise. avg is a per-stage i64 that starts at 0 and is updated as avg += trunc((|x| − avg)/16). The weight update for the sample is applied first (w += sgn(e)·a, wrapping i16, as before). Then the adapt values of the history samples 1, 2 and 8 positions older than x are halved with an arithmetic shift. avg and the adapt values are carried across mode-8 frames together with the weights and history. Stages with mu ≥ 0 are unchanged.
 * **Presets 12, 14 and 15 are redefined** (profile 0x04 was unreleased): 12 = (512,14,−8),(32,10,−8),(16,10,−8); 14 = (1024,15,−8),(256,13,−8),(32,10,−8),(16,11,−8); 15 = (2048,16,−8),(512,14,−8),(32,10,−8),(16,11,−8).
-* Encoder (not normative): `max` searches presets 1–15. 16-bit `fast`/`default` add preset 12, and 24-bit `default` adds preset 15.
+* Encoder (not normative): `max` searches presets 1–15. (Round 6: the long magnitude-adaptive presets are `max`-only; `fast`/`default` use presets 1–8 as in round 4, for decode speed.)
 * Encoder (not normative): `max` also tries a 4 s chain plan (170.7 ms frames × 24 per segment) for int and stereo material.
+
+### 8.5 Round 6 additions (still profile 0x04)
+* **Frame mode 12: sparse values.** Layout: `[12][flags u8: b0 = new table, other bits 0][if b0: uv count (1–4096), uv zz(v0), then count−1 × uv (v_i − v_{i−1} − 1)][range-coder bytes]`. The table is the sorted list of distinct sample values. Each sample is an index into the table, coded with an adaptive binary range coder in the LZMA style: 32-bit range, 11-bit probabilities starting at 1024, adaptation shift 5, a 5-byte flush per frame, and the decoder primes itself with 5 bytes, reading 0 past the end. For each sample:
+  1. A bit "index == previous index" is coded, with context = the last two such bits.
+  2. If that bit is 0, the index is coded MSB-first as a binary tree of B = max(1, ceil(log2(count))) bits, with tree context = previous index >> max(0, B − 8).
+  
+  The probabilities, previous index and flag history carry across the mode-12 frames of one chain. The first frame (b0 = 1) resets them, and the previous index starts at 0. The decoded samples also feed the chain's LPC history.
+* Encoder (not normative): a chain is coded in mode 12 when it has ≤ 4096 distinct values, at least 4 samples per value, and the result is smaller than the normal chain. `UPA_NO_SPARSE=1` disables it.

@@ -420,7 +420,7 @@ fn encode_lms(pr: &Pred) -> Option<(Vec<u8>, Vec<u64>)> {
 // ---------------------------------------------------------------------------------------------------------------
 pub const HIST: usize = 32;
 #[derive(Default, Clone, Debug)]
-pub struct Ctx { pub hist: Vec<i64>, pub rh: [Vec<i64>; 2], pub lms: Option<(u8, Vec<crate::lms::St>)>, pub table: Option<Vec<u32>>, pub coefs: Option<(Vec<i32>, u32)>, pub adapt: Option<u64> }
+pub struct Ctx { pub hist: Vec<i64>, pub rh: [Vec<i64>; 2], pub lms: Option<(u8, Vec<crate::lms::St>)>, pub table: Option<Vec<u32>>, pub coefs: Option<(Vec<i32>, u32)>, pub adapt: Option<u64>, pub sp: Option<Box<crate::sparse::SpState>> }
 fn tail(v: &mut Vec<i64>, x: &[i64]) { if x.len() >= HIST { *v = x[x.len() - HIST..].to_vec(); } else { v.extend_from_slice(x); let k = v.len().saturating_sub(HIST); v.drain(..k); } }
 impl Ctx {
     pub fn reset_state(&mut self) { self.lms = None; self.table = None; self.coefs = None; self.adapt = None; }
@@ -459,6 +459,16 @@ pub fn wasted_bits(x: &[i64]) -> u32 { let o = x.iter().fold(0u64, |a, &v| a | v
 /// Encode one (branch, segment) chain. v1.2: when every sample of the chain has k >= 1 common trailing zero bits, the chain
 /// is coded on x >> k (with the root predictor input also >> k) and every frame is wrapped as [10][k][inner frame].
 pub fn encode_chain(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
+    let normal = encode_chain_w(x, root, fs, window, mo, presets);
+    // R6 (0x04): sparse-value mode 12, kept only when the whole chain codes smaller
+    if SPARSE.load(std::sync::atomic::Ordering::Relaxed) { if let Some(v) = crate::sparse::table(x) {
+        let sp = crate::sparse::encode_chain(x, fs, v); let sz = |f: &Vec<Vec<u8>>| f.iter().map(|b| b.len()).sum::<usize>();
+        if sz(&sp) < sz(&normal) { return sp; } } }
+    normal
+}
+/// R6 sparse-value mode on/off (UPA_NO_SPARSE=1 disables it in the encoder; decoders always accept mode 12 in 0x04).
+pub static SPARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn encode_chain_w(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     let k = wasted_bits(x);
     if k == 0 || !WASTED.load(std::sync::atomic::Ordering::Relaxed) { return encode_chain_p(x, root, fs, window, mo, presets); }
     let xs: Vec<i64> = x.iter().map(|&v| v >> k).collect();
@@ -585,6 +595,7 @@ fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Re
 /// Decode one int frame inside a segment chain (any mode; non-mode-8 frames reset carried state).
 pub fn decode_int_frame_ctx(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Result<Vec<i64>> {
     if d.first() == Some(&8) { return decode_st(d, n, root, ctx); }
+    if d.first() == Some(&12) { let x = crate::sparse::decode_frame(d, n, &mut ctx.sp)?; ctx.push_hist(&x, root); return Ok(x); }
     if d.first() == Some(&10) { let (k, inner, rs) = unwrap_wasted(d, n, root)?; let rr = rs.as_ref().map(|r| [&r[0][..], &r[1][..]]);
         return Ok(decode_int_frame_ctx(inner, n, rr, ctx)?.into_iter().map(|v| v.wrapping_shl(k)).collect()); }
     let x = decode_int_frame(d, n, root)?; ctx.reset_state(); ctx.push_hist(&x, root); Ok(x)

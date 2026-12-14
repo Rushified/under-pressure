@@ -26,6 +26,7 @@ fn run() -> Result<()> {
               if std::env::var("UPA_NO_LMS").is_ok() { underpressure::frame::LMS.store(false, Relaxed); }
               if std::env::var("UPA_NO_STATEFUL").is_ok() { underpressure::frame::STATEFUL.store(false, Relaxed); }
               if std::env::var("UPA_NO_WASTED").is_ok() { underpressure::frame::WASTED.store(false, Relaxed); }
+              if std::env::var("UPA_NO_SPARSE").is_ok() { underpressure::frame::SPARSE.store(false, Relaxed); }
               if std::env::var("UPA_NO_FLOAT_CHAIN").is_ok() { underpressure::frame::FLOAT_CHAIN.store(false, Relaxed); } }
             if let Some(v) = fl.get("level") { o.set_level(Level::parse(v).ok_or_else(|| UpaError(format!("--level must be fast|default|max, got {:?}", v)))?); }
             if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
