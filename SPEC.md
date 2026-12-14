@@ -180,3 +180,4 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
   The probabilities, previous index and flag history carry across the mode-12 frames of one chain. The first frame (b0 = 1) resets them, and the previous index starts at 0. The decoded samples also feed the chain's LPC history.
 * Encoder (not normative): a chain is coded in mode 12 when it has ≤ 4096 distinct values, at least 4 samples per value, and the result is smaller than the normal chain. `UPA_NO_SPARSE=1` disables it.
 * Encoder (not normative): the JX least-squares fit uses every 2nd sample at `fast`/`default` and every sample at `max`. `UPA_JX_STRIDE` overrides this.
+* **Preset 13 is redefined** (round 6): (256,13,−8),(32,10,−8),(16,11,−8), a medium magnitude-adaptive cascade. 16-bit `fast`/`default` add it; the 512–2048-tap presets 12, 14 and 15 stay `max`-only.
