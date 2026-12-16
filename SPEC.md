@@ -181,3 +181,11 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
 * Encoder (not normative): a chain is coded in mode 12 when it has ≤ 4096 distinct values, at least 4 samples per value, and the result is smaller than the normal chain. `UPA_NO_SPARSE=1` disables it.
 * Encoder (not normative): the JX least-squares fit uses every 2nd sample at `fast`/`default` and every sample at `max`. `UPA_JX_STRIDE` overrides this.
 * **Preset 13 is redefined** (round 6): (256,13,−8),(32,10,−8),(16,11,−8), a medium magnitude-adaptive cascade. 16-bit `fast`/`default` add it; the 512–2048-tap presets 12, 14 and 15 stay `max`-only.
+
+### 8.6 Round 9 additions (still profile 0x04)
+* Encoder (not normative): at `max`, **mono and multichannel** input (channels == 1 or channels > 2) additionally tries long / whole-file segment plans:
+  (170.7 ms frames × 60 per segment), (170.7 ms × 4000), (20 ms × 500), (20 ms × 30000) and (85.3 ms × 700), each with the full LMS preset search. The smallest plan wins,
+  so `max` never trails its previous result. Stereo input and the `fast`/`default` presets are unchanged. `UPA_NO_LONGSEG=1` disables the extra plans.
+  This is an encoder-only change: **the format is unchanged** (only `frames_per_seg` in the header may be larger, which existing decoders already read).
+  Measured on the fast subset at `max`: mono #79 −0.028, #82 −0.722 points; 5.1 #94 −0.092 points.
+  Decode note: longer segments mean fewer independently decodable segments, so multithreaded decode can be slower (e.g. a whole-file segment).

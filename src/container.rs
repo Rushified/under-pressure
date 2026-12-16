@@ -174,7 +174,11 @@ impl EncodeOptions {
             Level::Default => if bits == 16 { vec![mk(long, vec![1, 2, 3, 4, 5, 6, 13], 1)] } else if float { vec![mk(short, vec![1, 2, 3, 5], 1)] } else { vec![mk(short, (1..=7).collect(), 1)] },
             // max: every geometry, full presets, probe + estimate stereo modes fully coded; plans run concurrently
             // R5: max adds a long-segment plan (170.7 ms x 24 = 4 s chains) so the 1-2k-tap LMS stages converge further
-            Level::Max => if float && nch > 2 { vec![mk(short, all.clone(), 2), mk(long, all, 2)] } else { vec![mk(long, all.clone(), 2), mk(long24, all.clone(), 2), mk(mid, all.clone(), 2), mk(short, all, 2)] },
+            Level::Max => { let mut v = if float && nch > 2 { vec![mk(short, all.clone(), 2), mk(long, all.clone(), 2)] } else { vec![mk(long, all.clone(), 2), mk(long24, all.clone(), 2), mk(mid, all.clone(), 2), mk(short, all.clone(), 2)] };
+                // R9: mono and multichannel (not stereo) add long / whole-file segment plans: chains adapt further; smallest plan wins.
+                // UPA_NO_LONGSEG=1 disables them. Encoder-only change, the format is unchanged.
+                if (nch == 1 || nch > 2) && std::env::var_os("UPA_NO_LONGSEG").is_none() { for g in [(long.0, 60u32), (long.0, 4000), (short.0, 500), (short.0, 30000), (mid.0, 700)] { v.push(mk(g, all.clone(), 2)); } }
+                v },
         }
     }
     /// Effective LMS presets for 24-bit integer chains: lms_presets > UPA_ST_PRESETS > level.
