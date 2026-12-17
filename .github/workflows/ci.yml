@@ -93,11 +93,11 @@ jobs:
           PKG_CONFIG_PATH: ${{ runner.temp }}/stage/lib/pkgconfig
         run: |
           pkg-config --cflags --libs underpressure
-          test "$(pkg-config --modversion underpressure)" = "1.2.1"
+          test "$(pkg-config --modversion underpressure)" = "2.3.1"
           printf '#include <underpressure_sdk.h>\n#include <stdio.h>\nint main(void){puts(upa_sdk_version());return 0;}\n' > "$RUNNER_TEMP/pc.c"
           cc -std=c11 -Wall -Werror "$RUNNER_TEMP/pc.c" -o "$RUNNER_TEMP/pc" \
             $(pkg-config --cflags --libs --static underpressure)
-          test "$("$RUNNER_TEMP/pc")" = "1.2.1"
+          test "$("$RUNNER_TEMP/pc")" = "2.3.1"
       - name: C SDK examples + bit-exact test (make test)
         run: make -C sdk/c test CFLAGS="-O2 -std=c11 -Wall -Wextra -Wpedantic -Werror"
 
