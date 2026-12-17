@@ -34,6 +34,9 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   UPA_NO_FUSE=1 uses the separate loops.
 - PCM interleave in 256-sample time tiles (each channel pass stays in cache): 1-thread decode full #100 default 11.15 -> 10.84 s median
   of 5 (WavPack -hhx6 11.24 s), leadme128_60s 28.80 -> 27.91 s; same bytes.
+- Solved channels (root-solve and partner entries) decode in dependency waves, each wave in parallel over (segment, entry); before,
+  one segment's solved entries ran on one thread. leadme128_60s max (one segment, 61 partners) @8t 40.0-46.6 -> 14.5 s; default @8t
+  4.3-5.8 -> 3.9-4.5 s; @1t unchanged within noise (62.1/63.6 vs 64.3/65.1 s). Same output.
 
 ### CLI
 - Preset lineup: the CLI offers `--level default|max`; `fast` is kept as an alias for default and `-p` as a short form of `--level`

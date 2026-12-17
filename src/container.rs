@@ -802,13 +802,25 @@ impl UpaFile {
             let solved: Vec<(usize, usize)> = hdr.solve.iter().enumerate().filter_map(|(q, s)| chbr.iter().position(|&b| hdr.branches[b].channel == s.channel).map(|bi| (q, bi))).collect();
             if !solved.is_empty() {
                 let roots_r = &roots; let dec_r = &dec; let solved_r = &solved;
-                let outs: Vec<Result<Vec<Chan>>> = par_map(nsg, threads, |i| -> Result<Vec<Chan>> {
-                    let (si, _, cnt, nfr, ent, blobs) = &segr[i];
-                    let (rl, rr) = match &roots_r[i] { Some((Chan::I(l), Chan::I(r))) => (l, r), _ => return err("solved channel needs the integer root") };
-                    let mut done: Vec<(usize, Chan)> = vec![];
-                    for &(q, bi) in solved_r { let sv = &hdr.solve[q]; let b = chbr[bi];
-                        let s = { let get = |k: usize| { let bk = boc.get(k).copied().flatten()?; let pk = chbr.iter().position(|&x| x == bk)?;
-                                if let Some((_, c)) = done.iter().find(|(p, _)| *p == pk) { return Some(chref(c)); } dec_r[pk * nsg + i].as_ref().map(chref) };
+                // v2.4 P3 step 7: decode solved entries in dependency waves, each wave in parallel over (segment, entry). Partner
+                // entries (side 2) depend only on their partner; a root-solved entry (side 0/1) on every entry before it. Long-segment
+                // files (max: one segment) decoded all partner channels on one thread before.
+                let _ = (roots_r, dec_r, solved_r);
+                let mut wave = vec![0usize; solved.len()];
+                for j in 0..solved.len() { let sv = &hdr.solve[solved[j].0];
+                    wave[j] = if sv.side == 2 { let p = sv.gq.iter().position(|&g| g != 0).unwrap_or(0);
+                        (0..j).filter(|&q| hdr.solve[solved[q].0].channel as usize == p).map(|q| wave[q] + 1).max().unwrap_or(0) }
+                        else { (0..j).map(|q| wave[q] + 1).max().unwrap_or(0) }; }
+                let nw = wave.iter().copied().max().unwrap_or(0) + 1;
+                for w in 0..nw {
+                    let jobs: Vec<(usize, usize)> = (0..nsg).flat_map(|i| (0..solved.len()).filter(|&j| wave[j] == w).map(move |j| (i, j))).collect();
+                    let dec_r = &dec;
+                    let outs: Vec<Result<Chan>> = par_map(jobs.len(), threads, |x| -> Result<Chan> {
+                        let (i, j) = jobs[x]; let (q, bi) = solved[j];
+                        let (si, _, cnt, nfr, ent, blobs) = &segr[i];
+                        let (rl, rr) = match &roots[i] { Some((Chan::I(l), Chan::I(r))) => (l, r), _ => return err("solved channel needs the integer root") };
+                        let sv = &hdr.solve[q]; let b = chbr[bi];
+                        let s = { let get = |k: usize| { let bk = boc.get(k).copied().flatten()?; let pk = chbr.iter().position(|&x| x == bk)?; dec_r[pk * nsg + i].as_ref().map(chref) };
                             solve_signal(sv, if sv.side == 0 { rl } else { rr }, &get, flt) };
                         let blob = blobs[b].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("frame count"); }
                         let mut ctx = frame::Ctx::default(); let mut hs = vec![];
@@ -817,11 +829,10 @@ impl UpaFile {
                             match &mut acc { Chan::F(v) => { let x = frame::decode_float_frame_ctx_rf(d, n, &mut ctx, Some([sl, sl]), SOLVE_FRAC_F32)?; hs.push(h_f(H0, &x)); v.extend(x); }
                                 Chan::I(v) => { let x = frame::decode_int_frame_ctx(d, n, Some([sl, sl]), &mut ctx)?; hs.push(h_i(H0, &x)); v.extend(x); } } }
                         if fold(&hs) != ent[b].1 { return err(format!("checksum mismatch: segment {} branch {}", si, b)); }
-                        done.push((bi, acc));
-                    }
-                    Ok(done.into_iter().map(|x| x.1).collect())
-                });
-                for (i, o) in outs.into_iter().enumerate() { for (j, c) in o?.into_iter().enumerate() { dec[solved[j].1 * nsg + i] = Some(c); } }
+                        Ok(acc)
+                    });
+                    for (x, o) in outs.into_iter().enumerate() { let (i, j) = jobs[x]; dec[solved[j].1 * nsg + i] = Some(o?); }
+                }
             }
             Ok((segs, roots, dec)) };
             let prev = pending.take();

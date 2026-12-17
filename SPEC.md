@@ -231,6 +231,9 @@ renormalisation while 4 bytes remain; values and error conditions for valid stre
 
 PCM output is interleaved in 256-sample time tiles (no format effect).
 
+Decoders may decode solved entries out of table order as long as every entry's inputs are decoded first (the reference decoder runs
+dependency waves in parallel: a partner entry waits for its partner, a side 0/1 entry for every entry before it).
+
 ### 9.4 Partner-predicted Level 2 channels (side 2)
 A stem split into L/R files, a doubled mic or an object and its bus often predict each other much better than the root does. A **partner
 entry** (channel c, side 2, gq) predicts Level 2 channel c from one other Level 2 channel p, the only index with gq[p] != 0 (gq[c] = 0).
