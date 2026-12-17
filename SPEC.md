@@ -231,3 +231,8 @@ runs. Plans keep the 2.3.1 thread split, so with enough memory the schedule and 
 the bytes, unless a plan alone exceeds the budget and is skipped.
 Measured: #100 full length (13 ch f32 192 kHz, 90 s) at 4 threads: 429,372,383 bytes, 852 s, 11.0 GB peak, all plans concurrent
 (2.3.1-style schedule: 927 s). t093 with UPA_MEM_MB=4000: 167,554,422 bytes (identical), peak RSS 7.78 GB -> 3.80 GB, 1315 s.
+
+### 9.3 Decoder implementation notes (not normative)
+The x86 AVX2 decoder undoes LMS stages with register-resident kernels (see CHANGELOG 2.4.0-dev). They use the same wrapping i16 weight
+and wrapping i32 dot arithmetic as section 5 (wrapping sums are order-independent), so output is identical to the scalar, SSE2, NEON and
+WASM paths; tests/lms_simd.rs and verify_v24.sh check this.

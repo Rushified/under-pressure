@@ -280,6 +280,36 @@ mod small {
         }
         for j in 0..NV { _mm256_storeu_si256(w.as_mut_ptr().add(16 * j) as *mut __m256i, wv[j]); } w[taps - 1] = wl;
     }
+
+    /// v2.4 P3: long-stage decode (mu >= 0, taps % 16 == 0, taps >= 48). Chunks 0..T/16-2 stay in memory (their newest element is at
+    /// least 16 samples old, so loads never wait on a pending store); the last chunk uses the sliding-register scheme of undo2_avx2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn undo3_avx2(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+        let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap, wp) = (h.as_mut_ptr(), a.as_mut_ptr(), w.as_mut_ptr());
+        let nb = taps / 16 - 1; let l = nb * 16;
+        let mut wv = _mm256_loadu_si256(wp.add(l) as *const __m256i); let mut av = _mm256_loadu_si256(ap.add(l) as *const __m256i);
+        let mut hv = _mm256_loadu_si256(hp.add(1 + l) as *const __m256i);
+        let mut acc = { let mut s = _mm256_setzero_si256(); for j in 0..=nb { s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_loadu_si256(wp.add(16 * j) as *const __m256i), _mm256_loadu_si256(hp.add(16 * j) as *const __m256i))); } hsum256(s) };
+        let mut wl = *wp.add(taps - 1); let mut pa = *ap.add(taps - 1);
+        for i in 0..n {
+            let e = *inp.get_unchecked(i); let s = sgn(e);
+            let (mut d0, mut d1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            if s != 0 { let vs = _mm256_set1_epi16(s);
+                let mut j = 0; while j < nb { let p = wp.add(16 * j) as *mut __m256i; let nw = _mm256_add_epi16(_mm256_loadu_si256(p), _mm256_sign_epi16(_mm256_loadu_si256(ap.add(i + 16 * j) as *const __m256i), vs));
+                    _mm256_storeu_si256(p, nw); let m = _mm256_madd_epi16(nw, _mm256_loadu_si256(hp.add(i + 1 + 16 * j) as *const __m256i)); if j & 1 == 0 { d0 = _mm256_add_epi32(d0, m); } else { d1 = _mm256_add_epi32(d1, m); } j += 1; }
+                wv = _mm256_add_epi16(wv, _mm256_sign_epi16(av, vs)); wl = wl.wrapping_add(pa.wrapping_mul(s));
+            } else { let mut j = 0; while j < nb { let m = _mm256_madd_epi16(_mm256_loadu_si256(wp.add(16 * j) as *const __m256i), _mm256_loadu_si256(hp.add(i + 1 + 16 * j) as *const __m256i)); if j & 1 == 0 { d0 = _mm256_add_epi32(d0, m); } else { d1 = _mm256_add_epi32(d1, m); } j += 1; } }
+            let vpart = hsum256(_mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_madd_epi16(wv, hv)));
+            let x = e.wrapping_add((acc >> sh) as i64);
+            *out.get_unchecked_mut(i) = x;
+            let hx = sat(x); let anew = sgn(x) * mu; *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
+            acc = vpart.wrapping_add(wl as i32 * hx as i32);
+            av = slide_top(av, pa); hv = slide_top(hv, hx); pa = anew;
+        }
+        _mm256_storeu_si256(wp.add(l) as *mut __m256i, wv); *wp.add(taps - 1) = wl;
+    }
     #[target_feature(enable = "avx2")]
     pub unsafe fn undo_reg8(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
         let taps = 8; let n = inp.len(); if n == 0 { return; }
@@ -308,6 +338,7 @@ fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, 
         if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) {
             static REG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); static UNDO2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *REG.get_or_init(|| std::env::var("UPA_NO_REGLMS").is_err()) { match taps {
+                k if k >= 48 && k % 16 == 0 && undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo3_avx2(inp, out, taps, sh, mu, w, h, a) }; return; }
                 8 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_reg8(inp, out, sh, mu, w, h, a, avg) }; return; }
                 16 if undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<1>(inp, out, sh, mu, w, h, a) }; return; }
                 32 if undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<2>(inp, out, sh, mu, w, h, a) }; return; }

@@ -17,6 +17,13 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - max plans run under a memory budget (UPA_MEM_MB; default 80% of MemAvailable). A plan starts only when its estimated working set fits
   next to the running ones; bytes are unchanged. Plans keep the v2.3.1 thread split, so a machine with enough RAM runs the same schedule.
 
+### Decoder speed (bit-exact; no format change)
+- AVX2 LMS decode kernels: 8/16/32-tap stages keep weights and the a/h windows in registers (sliding one lane per sample) and take the
+  newest lane in scalar, which removes store-forwarding stalls; longer stages (mu >= 0) keep older chunks in memory and only the last
+  chunk in registers. Plus a single bit-reader call for adapt raw bits, a packed rANS slot table and a fixed-window LPC restore.
+  1-thread decode: full #100 default 18.5 -> 13.2 s; uni48 (128 ch float) default 110.9 -> 76.0 s (P3 step 1 build). UPA_NO_UNDO2=1 /
+  UPA_NO_REGLMS=1 switch the new kernels off.
+
 ### CLI
 - `--channels` accepts group / preset names (e.g. `--channels strings,root`).
 
