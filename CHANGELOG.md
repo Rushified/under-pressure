@@ -57,6 +57,11 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   t073 (24-bit) default @1t 0.420 -> 0.365 s (-13.1 %).
 
 ### CLI
+- ADM BWF and channel descriptors (SPEC 9.6): `upa encode` keeps `bext` / `chna` / `axml` byte-exact (static blob key `upa_adm`), maps
+  `chna` + `axml` to a per-channel descriptor table `upa_channels` (name, role, hierarchical group) and adds every group prefix and role as a
+  header preset. `--channel ch:name[:role[:group]]` (encode), `--group <g>`, `name:<n>` and bare names / groups in `--channels` (decode, verify;
+  root and partner dependencies are decoded automatically); `upa info` lists descriptors and ADM chunk sizes. Full-channel WAV decode restores
+  the chunks byte-for-byte. No bitstream change.
 - Preset lineup: the CLI offers `--level default|max`; `fast` is kept as an alias for default and `-p` as a short form of `--level`
   (`-p fast` == default). The library `Level::Fast` and FFI level 0 are unchanged for existing callers (deprecated).
 - `--channels` accepts group / preset names (e.g. `--channels strings,root`).

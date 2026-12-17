@@ -9,6 +9,7 @@ pub mod sparse;
 pub mod wav;
 pub mod json;
 pub mod spatial;
+pub mod adm;
 pub mod container;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi; // native C ABI; the wasm32 build exports its own API from wasm/lib.rs

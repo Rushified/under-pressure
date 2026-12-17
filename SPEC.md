@@ -300,3 +300,16 @@ Float32 (float partners on; MD5 OK):
 * #100 (13 ch f32 192 kHz, 3-63 channels, competing path): max 424,373,007 B 47.228 % (1199.8 s under UPA_MEM_MB=6000, 8.23 GB; the
   unbudgeted run was OOM-killed at 12.7 GB on the 15 GB box) and ultra 424,373,007 B (725.1 s, 11.5 GB), byte-identical files; both
   429,372,383 B 47.785 % before float partners (-0.56 pt). Decode 1t ~35.2-35.8 s, 8t ~5.1-5.5 s for both.
+
+### 9.6 ADM BWF metadata and per-channel descriptor table
+Inside the existing static spatial JSON blob (profile 0x04 / 0x05; decoders ignore unknown keys, so older 2.x decoders still decode the audio):
+* `"upa_channels"`: optional array of `{"channel": u16, "id": str, "name": str, "role": str, "group": str}` descriptors
+  (role: bed, object, stem, hoa, matrix, binaural, ...; group: slash-delimited hierarchy such as `Orchestra/Strings`).
+  Every group-path prefix and every non-empty role is also written as a header preset, so `--channels <group>` / `--group <group>` selects those
+  branches without parsing JSON; `--channels name:<name>` or a bare channel name resolves through `upa_channels`. Root and partner dependencies
+  of the requested channels are decoded automatically (as for any selective decode).
+* `"upa_adm"`: optional object with the base64 raw bytes of the `bext`, `chna` and `axml` chunks (`bext_b64`, `chna_b64`, `axml_b64`).
+  The encoder reads them from RIFF / RF64 / BW64 input (chunks before or after `data`), fills `upa_channels` and the group presets from the
+  ITU-R BS.2076 / BS.2088 `chna` + `axml` (audioContent / audioObject / audioChannelFormat names and typeDefinition), and stores the raw chunks.
+  A full-channel WAV decode writes `bext` before `fmt ` and `chna` / `axml` after `data`, byte-identical to the input chunks (RIFF below 4 GiB,
+  BW64 with ds64 above). CLI: `upa encode --channel ch:name[:role[:group]]` adds or overrides descriptors; `upa info` lists them.

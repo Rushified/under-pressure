@@ -170,3 +170,114 @@ fn v24_float_partner_entries_bitexact() {
     for s in &h.solve { let (one, _) = decode_all(&p, &[Sel::Ch(s.channel)]); assert_eq!(one[0], data[s.channel as usize], "selective"); }
 }
 
+
+#[test]
+fn v24_adm_bwf_descriptors_and_selective_decode() {
+    use underpressure::wav::{AdmChunks, read_adm_chunks, write_header_adm, write_trailing_adm};
+    // 6 ch int24 ADM BWF with bext + chna + axml; ch5 = ch4 + tiny noise so ch5 is partner-predicted (side 2) from ch4.
+    let (nch, n) = (6usize, 48000 * 3 + 7);
+    let mut r = Rng(9001);
+    let mut data: Vec<Vec<u32>> = vec![vec![0; n]; nch];
+    let mut s = [0i64; 5];
+    for t in 0..n {
+        for c in 0..5 { s[c] = (s[c] * 255 / 256 + (r.next() % 4001) as i64 - 2000).clamp(-4_000_000, 4_000_000); data[c][t] = (s[c] as i32 as u32) & 0xffffff; }
+        let v5 = (s[4] + (r.next() % 33) as i64 - 16).clamp(-4_000_000, 4_000_000);
+        data[5][t] = (v5 as i32 as u32) & 0xffffff;
+    }
+    // Build ITU-R BS.2076 binary chna (4-byte header + 6 * 40-byte entries)
+    let mut chna = Vec::new();
+    chna.extend(6u16.to_le_bytes()); chna.extend(6u16.to_le_bytes());
+    let uids = ["ATU_00000001", "ATU_00000002", "ATU_00000003", "ATU_00000004", "ATU_00000005", "ATU_00000006"];
+    let tfs  = ["AT_00010001_01", "AT_00010002_01", "AT_00031001_01", "AT_00031002_01", "AT_00031003_01", "AT_00031004_01"];
+    let pfs  = ["AP_00010001", "AP_00010001", "AP_00031001", "AP_00031001", "AP_00031002", "AP_00031002"];
+    for i in 0..6 {
+        chna.extend(((i + 1) as u16).to_le_bytes());
+        let mut u = [0u8; 12]; u[..uids[i].len()].copy_from_slice(uids[i].as_bytes()); chna.extend(u);
+        let mut tf = [0u8; 14]; tf[..tfs[i].len()].copy_from_slice(tfs[i].as_bytes()); chna.extend(tf);
+        let mut pf = [0u8; 11]; pf[..pfs[i].len()].copy_from_slice(pfs[i].as_bytes()); chna.extend(pf);
+        chna.push(0);
+    }
+    let axml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ebuCoreMain><coreMetadata><format><audioFormatExtended>
+  <audioContent audioContentID="ACO_1001" audioContentName="Orchestra">
+    <audioObjectIDRef>AO_1001</audioObjectIDRef>
+    <audioObjectIDRef>AO_1002</audioObjectIDRef>
+  </audioContent>
+  <audioContent audioContentID="ACO_1002" audioContentName="Lead">
+    <audioObjectIDRef>AO_1003</audioObjectIDRef>
+  </audioContent>
+  <audioObject audioObjectID="AO_1001" audioObjectName="Bed">
+    <audioPackFormatIDRef>AP_00010001</audioPackFormatIDRef>
+    <audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+    <audioTrackUIDRef>ATU_00000002</audioTrackUIDRef>
+  </audioObject>
+  <audioObject audioObjectID="AO_1002" audioObjectName="Strings">
+    <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef>
+    <audioTrackUIDRef>ATU_00000003</audioTrackUIDRef>
+    <audioTrackUIDRef>ATU_00000004</audioTrackUIDRef>
+  </audioObject>
+  <audioObject audioObjectID="AO_1003" audioObjectName="Vocals">
+    <audioPackFormatIDRef>AP_00031002</audioPackFormatIDRef>
+    <audioTrackUIDRef>ATU_00000005</audioTrackUIDRef>
+    <audioTrackUIDRef>ATU_00000006</audioTrackUIDRef>
+  </audioObject>
+  <audioChannelFormat audioChannelFormatID="AC_00010001" audioChannelFormatName="Room_L" typeLabel="0001" typeDefinition="DirectSpeakers"/>
+  <audioChannelFormat audioChannelFormatID="AC_00010002" audioChannelFormatName="Room_R" typeLabel="0001" typeDefinition="DirectSpeakers"/>
+  <audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Violins_I" typeLabel="0003" typeDefinition="Objects"/>
+  <audioChannelFormat audioChannelFormatID="AC_00031002" audioChannelFormatName="Violins_II" typeLabel="0003" typeDefinition="Objects"/>
+  <audioChannelFormat audioChannelFormatID="AC_00031003" audioChannelFormatName="VoxMain" typeLabel="0003" typeDefinition="Objects"/>
+  <audioChannelFormat audioChannelFormatID="AC_00031004" audioChannelFormatName="VoxDouble" typeLabel="0003" typeDefinition="Objects"/>
+</audioFormatExtended></format></coreMetadata></ebuCoreMain>"#.to_vec();
+    let bext = b"UPA_ADM_BEXT_TEST_PAYLOAD_ODD".to_vec(); // odd length tests RIFF pad byte
+    let orig_adm = AdmChunks { bext: Some(bext), chna: Some(chna), axml: Some(axml) };
+
+    let w_in = tmp("adm_in.wav");
+    {
+        let mut f = std::fs::File::create(&w_in).unwrap();
+        write_header_adm(&mut f, nch as u16, 48000, false, 24, n as u64, &orig_adm).unwrap();
+        let mut pcm = Vec::with_capacity(n * nch * 3);
+        for t in 0..n { for c in 0..nch { let b = (data[c][t] as i32).to_le_bytes(); pcm.extend_from_slice(&b[..3]); } }
+        std::io::Write::write_all(&mut f, &pcm).unwrap();
+        write_trailing_adm(&mut f, nch as u16, 24, n as u64, &orig_adm).unwrap();
+    }
+    assert_eq!(read_adm_chunks(&w_in).unwrap(), orig_adm, "input ADM WAV chunks");
+
+    let p = tmp("adm_out.upa");
+    let mut o = EncodeOptions::default(); o.root = RootMode::Pair(0, 1);
+    encode_file(&w_in, &p, &o).unwrap();
+
+    let mut u = UpaFile::open(&p).unwrap();
+    assert!(u.hdr.solve.iter().any(|s| s.side == 2 && (s.channel == 5 || s.channel == 4)), "partner entry chosen on ch4/ch5");
+    assert_eq!(u.adm_chunks().unwrap(), orig_adm, "ADM chunks preserved in UPA");
+    let descs = u.channel_descriptors().unwrap();
+    assert_eq!(descs.len(), 6);
+    assert_eq!(descs[0].name, "Room_L"); assert_eq!(descs[0].role, "bed"); assert_eq!(descs[0].group, "Orchestra/Bed");
+    assert_eq!(descs[2].name, "Violins_I"); assert_eq!(descs[2].role, "object"); assert_eq!(descs[2].group, "Orchestra/Strings");
+    assert_eq!(descs[5].name, "VoxDouble"); assert_eq!(descs[5].role, "object"); assert_eq!(descs[5].group, "Lead/Vocals");
+
+    // Full decode to WAV preserves ADM chunks byte-for-byte + bit-exact PCM
+    let w_dec = tmp("adm_dec.wav");
+    let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+    decode_to_file(&p, &w_dec, &all, false, 2).unwrap();
+    assert_eq!(read_adm_chunks(&w_dec).unwrap(), orig_adm, "decoded ADM WAV chunks byte-exact");
+    let mut rdr = underpressure::wav::PcmReader::open(&w_dec).unwrap();
+    if let underpressure::wav::Seg::I(dec_pcm) = rdr.read_seg(0, n, 2).unwrap() {
+        for c in 0..nch { let got: Vec<u32> = dec_pcm[c].iter().map(|&v| (v as i32 as u32) & 0xffffff).collect(); assert_eq!(got, data[c], "full PCM ch {}", c); }
+    } else { panic!("expected int PCM"); }
+
+    // Selective decode by channel name (partner-predicted channel VoxDouble = ch5!)
+    let sel_vox = u.resolve_channels("name:VoxDouble").unwrap();
+    assert_eq!(sel_vox, vec![Sel::Ch(5)]);
+    assert_eq!(u.resolve_channels("VoxDouble").unwrap(), vec![Sel::Ch(5)]);
+    let (dec_vox, _) = decode_all(&p, &sel_vox);
+    assert_eq!(dec_vox[0], data[5], "selective decode by name (partner target) bit-exact");
+
+    // Selective decode by hierarchical group prefix ("Orchestra/Strings" -> ch2, ch3; "Orchestra" -> ch0..ch3)
+    let sel_str = u.resolve_channels("Orchestra/Strings").unwrap();
+    assert_eq!(sel_str, vec![Sel::Ch(2), Sel::Ch(3)]);
+    let (dec_str, _) = decode_all(&p, &sel_str);
+    assert_eq!(dec_str[0], data[2]); assert_eq!(dec_str[1], data[3]);
+    assert_eq!(u.resolve_channels("Orchestra").unwrap(), vec![Sel::Ch(0), Sel::Ch(1), Sel::Ch(2), Sel::Ch(3)]);
+    assert_eq!(u.resolve_channels("bed").unwrap(), vec![Sel::Ch(0), Sel::Ch(1)]);
+}
+

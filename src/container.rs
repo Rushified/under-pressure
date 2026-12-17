@@ -205,10 +205,12 @@ pub struct EncodeOptions { pub frame_ms: f64, pub seg_frames: u32, pub root: Roo
     /// v2.3.1 Level 1 stereo-mode search depth (frame::encode_root_chain_t exact: 0 estimate, 1 probe, 2 probe+estimate full, 3 all four).
     pub stereo_search: u8,
     /// v2.3.1: precision of the int downmix root of float files (24 default; 16 = 16-bit-grid preview root, much smaller).
-    pub root_bits: u32 }
+    pub root_bits: u32,
+    /// v2.4: optional per-channel descriptors (merged with ADM chna/axml if present in the input WAV).
+    pub descriptors: Vec<crate::adm::ChanDesc> }
 impl Default for EncodeOptions {
     fn default() -> Self { EncodeOptions { frame_ms: 20.0, seg_frames: 50, root: RootMode::Auto, root_pred: true, layout_az: None, spatial_json: None,
-        max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![], level: Level::Default, lms_presets: None, material_tuning: false, stereo_search: 1, root_bits: 24 } }
+        max_seconds: None, threads: crate::par::threads_default(), max_order: 32, presets: vec![], level: Level::Default, lms_presets: None, material_tuning: false, stereo_search: 1, root_bits: 24, descriptors: vec![] } }
 }
 impl EncodeOptions {
     pub fn with_level(level: Level) -> Self { let mut o = EncodeOptions::default(); o.set_level(level); o }
@@ -438,7 +440,20 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     if let Some(s) = o.max_seconds { total = total.min((s * sr as f64).round() as u64); }
     let fs = ((sr as f64) * o.frame_ms / 1000.0).round().max(16.0) as usize;
     let seg = fs as u64 * o.seg_frames as u64; let nseg = ((total + seg - 1) / seg) as u32;
-    let sp = match &o.spatial_json { Some(p) => Some(SpatialModel::build(&std::fs::read_to_string(p)?, nch)?), None => None };
+    let orig_sj = match &o.spatial_json { Some(p) => Some(std::fs::read_to_string(p)?), None => None };
+    let adm_chunks = wav::read_adm_chunks(inp).unwrap_or_default();
+    let mut descs = crate::adm::parse_adm_descriptors(&adm_chunks, nch as u16);
+    if let Some(sj) = &orig_sj {
+        for d in crate::adm::extract_descriptors(sj) {
+            if let Some(pos) = descs.iter().position(|x| x.channel == d.channel) { descs[pos] = d; } else { descs.push(d); }
+        }
+    }
+    for d in &o.descriptors {
+        if let Some(pos) = descs.iter().position(|x| x.channel == d.channel) { descs[pos] = d.clone(); } else { descs.push(d.clone()); }
+    }
+    descs.sort_by_key(|d| d.channel);
+    let merged_sj = crate::adm::merge_into_spatial_json(orig_sj.as_deref(), &descs, &adm_chunks)?;
+    let sp = match &merged_sj { Some(s) => Some(SpatialModel::build(s, nch)?), None => None };
     let is_int = format != FMT_F32;
     let mono_root = nch == 1 && o.root == RootMode::Auto;
     let resolved = if o.root == RootMode::Auto && nch > 2 && (sp.is_some() || o.layout_az.is_some()) { RootMode::Downmix } else { o.root.resolve(nch) };
@@ -468,7 +483,11 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     // v2.4: root-solved channels (SPEC 9.1). Up to two, ordered so the first never depends on the second.
     let solve: Vec<Solve> = match &dm { Some(d) if o.root_pred && std::env::var_os("UPA_NO_SOLVE").is_none() && frame::STATEFUL.load(std::sync::atomic::Ordering::Relaxed)
         && (is_int || frame::FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed)) && d.dynm.iter().all(|x| x.is_none()) => choose_solve(d, &energy, is_int), _ => vec![] };
-    let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
+    let mut presets = o.presets.clone();
+    for (gn, gch) in crate::adm::presets_from_descriptors(&descs) {
+        if !presets.iter().any(|(k, _)| k == &gn) { presets.push((gn, gch)); }
+    }
+    presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
     let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_V2, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
         total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, solve: solve.clone(), root_pred: o.root_pred && (is_int || root_mode == ROOT_DOWNMIX_I24) && root_mode != ROOT_MONO, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
     if (is_int || frame::FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed)) && hdr.root_pred && std::env::var_os("UPA_NO_PARTNER").is_none() && nch >= 4 && frame::STATEFUL.load(std::sync::atomic::Ordering::Relaxed) {
@@ -699,6 +718,53 @@ impl UpaFile {
         if self.hdr.root_mode == ROOT_MONO { return if c == 0 { Some(0) } else { None }; }
         self.hdr.branches.iter().position(|b| b.kind == BR_CHANNEL && b.channel == c)
     }
+    /// Read the static spatial JSON template (present when spatial metadata, channel descriptors, or ADM chunks were stored).
+    pub fn spatial_static_json(&mut self) -> Result<Option<String>> {
+        if self.hdr.spatial_len == 0 { return Ok(None); }
+        let sb = self.read_at(self.hdr.spatial_off, self.hdr.spatial_len as usize)?;
+        Ok(Some(spatial::parse_static(&sb)?.template))
+    }
+    /// Return per-channel descriptors stored in the file (from ADM chna/axml, --channel, or spatial JSON).
+    pub fn channel_descriptors(&mut self) -> Result<Vec<crate::adm::ChanDesc>> {
+        Ok(self.spatial_static_json()?.map(|s| crate::adm::extract_descriptors(&s)).unwrap_or_default())
+    }
+    /// Return raw ADM BWF chunks (bext, chna, axml) stored in the file, if any.
+    pub fn adm_chunks(&mut self) -> Result<crate::wav::AdmChunks> {
+        match self.spatial_static_json()? { Some(s) => crate::adm::extract_adm_chunks(&s), None => Ok(crate::wav::AdmChunks::default()) }
+    }
+    /// Resolve a comma-separated channel/group/name selector into Sel entries (indices, ranges, root, all, preset:<p>, name:<n>, group or channel names).
+    pub fn resolve_channels(&mut self, s: &str) -> Result<Vec<Sel>> {
+        let mut v = vec![];
+        let push_uniq = |v: &mut Vec<Sel>, item: Sel| { if !v.contains(&item) { v.push(item); } };
+        if let Some(p) = s.strip_prefix("preset:") {
+            let pr = self.hdr.presets.iter().find(|x| x.0 == p).ok_or_else(|| UpaError(format!("no preset {}", p)))?;
+            return Ok(pr.1.iter().map(|&c| if c == NONE16 { Sel::Root } else { Sel::Ch(c) }).collect());
+        }
+        let descs = self.channel_descriptors().unwrap_or_default();
+        for t in s.split(',').filter(|x| !x.is_empty()) {
+            if t == "root" { push_uniq(&mut v, Sel::Root); }
+            else if t == "all" { for c in 0..self.hdr.channels { push_uniq(&mut v, Sel::Ch(c)); } }
+            else if let Some(nm) = t.strip_prefix("name:") {
+                let d = descs.iter().find(|x| x.name == nm || x.id == nm).ok_or_else(|| UpaError(format!("no channel named {:?}", nm)))?;
+                push_uniq(&mut v, Sel::Ch(d.channel));
+            } else if let Some((a, b)) = t.split_once('-') {
+                if let (Ok(a), Ok(b)) = (a.parse::<u16>(), b.parse::<u16>()) { for c in a..=b { push_uniq(&mut v, Sel::Ch(c)); } continue; }
+                if let Some(pr) = self.hdr.presets.iter().find(|x| x.0 == t) {
+                    for &c in &pr.1 { push_uniq(&mut v, if c == NONE16 { Sel::Root } else { Sel::Ch(c) }); }
+                } else if let Some(d) = descs.iter().find(|x| x.name == t || x.id == t) {
+                    push_uniq(&mut v, Sel::Ch(d.channel));
+                } else { return err(format!("bad channel or unknown group/name {:?}", t)); }
+            } else if let Ok(c) = t.parse::<u16>() { push_uniq(&mut v, Sel::Ch(c)); }
+            else if let Some(pr) = self.hdr.presets.iter().find(|x| x.0 == t || x.0.strip_prefix("preset:") == Some(t)) {
+                for &c in &pr.1 { push_uniq(&mut v, if c == NONE16 { Sel::Root } else { Sel::Ch(c) }); }
+            } else if let Some(d) = descs.iter().find(|x| x.name == t || x.id == t) {
+                push_uniq(&mut v, Sel::Ch(d.channel));
+            } else {
+                return err(format!("bad channel or unknown group/name {:?} (groups: {})", t, self.hdr.presets.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+        Ok(v)
+    }
     pub fn decode(&mut self, sel: &[Sel], threads: usize, want_spatial: bool, sink: &mut dyn FnMut(u64, &[Chan]) -> Result<()>) -> Result<DecodeStats> {
         let n = self.hdr.nseg; self.decode_range(sel, threads, want_spatial, 0, n, sink)
     }
@@ -923,9 +989,12 @@ pub fn decode_upafile_to_file(u: &mut UpaFile, out: &str, sel: &[Sel], raw: bool
     let nout: usize = sel.iter().map(|s| if *s == Sel::Root { 2 } else { 1 }).sum();
     let mut w: Box<dyn Write> = if out == "-" { Box::new(BufWriter::with_capacity(1 << 22, std::io::stdout())) } else { Box::new(BufWriter::with_capacity(1 << 22, File::create(out)?)) };
     let b16 = u.hdr.format == FMT_INT16;
-    if !raw { let f = u.hdr.format == FMT_F32; wav::write_header(&mut *w, nout as u16, u.hdr.sample_rate, f, u.hdr.source_bits(), u.hdr.total_samples)?; }
+    let is_all = sel.len() == u.hdr.channels as usize && sel.iter().enumerate().all(|(i, s)| *s == Sel::Ch(i as u16));
+    let adm = if !raw && is_all { u.adm_chunks().unwrap_or_default() } else { wav::AdmChunks::default() };
+    if !raw { let f = u.hdr.format == FMT_F32; wav::write_header_adm(&mut *w, nout as u16, u.hdr.sample_rate, f, u.hdr.source_bits(), u.hdr.total_samples, &adm)?; }
     let mut buf = Vec::new();
     let st = u.decode(sel, threads, false, &mut |_, chs| { buf.clear(); if b16 { interleave16(chs, &mut buf) } else { interleave(chs, &mut buf) }; w.write_all(&buf)?; Ok(()) })?;
+    if !raw && !adm.is_empty() { wav::write_trailing_adm(&mut *w, nout as u16, u.hdr.source_bits(), u.hdr.total_samples, &adm)?; }
     w.flush()?; Ok(st)
 }
 fn dummy_header() -> Header { Header { sample_rate: 0, format: 0, profile: 1, channels: 0, frame_size: 1, frames_per_seg: 1, total_samples: 0, nseg: 0, root_mode: 0, root_a: 0, root_b: 0, root_pred: false, solve: vec![], branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 } }
