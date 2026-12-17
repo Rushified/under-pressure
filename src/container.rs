@@ -41,6 +41,26 @@ pub struct Header {
     pub sample_rate: u32, pub format: u8, pub profile: u8, pub channels: u16, pub frame_size: u32, pub frames_per_seg: u32,
     pub total_samples: u64, pub nseg: u32, pub root_mode: u8, pub root_a: u16, pub root_b: u16, pub root_pred: bool,
     pub branches: Vec<Branch>, pub presets: Vec<(String, Vec<u16>)>, pub spatial_off: u64, pub spatial_len: u64,
+    /// v2.4 (profile 0x05): root-solved Level 2 channels (SPEC 9.1).
+    pub solve: Vec<Solve>,
+}
+/// v2.4 root-solved channel: 'channel' is predicted from root side 'side' (0 = L, 1 = R) minus the other channels, with Q24 gains 'gq' (one per channel).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Solve { pub channel: u16, pub side: u8, pub gq: Vec<i32> }
+/// Fractional bits of a float file's solved signal relative to the int24 root grid.
+pub const SOLVE_FRAC_F32: u32 = 16;
+/// v2.4: the solved predictor of channel sv.channel for one segment span: (root_side * 2^-E - sum_{k != c} gq_k 2^-24 x_k) / (gq_c 2^-24),
+/// E = 23 for float files (output on a 2^-(23+SOLVE_FRAC_F32) grid), E = 0 for integer files (output rounded to integers). Plain IEEE f64
+/// multiply / add / divide in channel order (no fused ops, no libm), so every platform computes identical values.
+#[derive(Clone, Copy)]
+pub enum ChRef<'a> { I(&'a [i64]), F(&'a [u32]) }
+pub fn solve_signal<'a>(sv: &Solve, d: &[i64], ch: &dyn Fn(usize) -> Option<ChRef<'a>>, float: bool) -> Vec<i64> {
+    let n = d.len(); let c = sv.channel as usize; let mut acc: Vec<f64> = d.iter().map(|&v| if float { v as f64 / 8388608.0 } else { v as f64 }).collect();
+    for (k, &g) in sv.gq.iter().enumerate() { if k == c || g == 0 { continue; } let gk = g as f64 / 16777216.0;
+        match ch(k) { Some(ChRef::F(x)) => for i in 0..n.min(x.len()) { let v = f32::from_bits(x[i]); let v = if v.is_finite() { v as f64 } else { 0.0 }; acc[i] -= gk * v; },
+            Some(ChRef::I(x)) => for i in 0..n.min(x.len()) { acc[i] -= gk * x[i] as f64; }, None => {} } }
+    let gc = sv.gq[c] as f64 / 16777216.0; let sc = if float { (1u64 << (23 + SOLVE_FRAC_F32)) as f64 } else { 1.0 };
+    acc.into_iter().map(|a| { let s = a / gc * sc; if s.is_finite() { s.round().clamp(-4.0e18, 4.0e18) as i64 } else { 0 } }).collect()
 }
 fn put_str(b: &mut Vec<u8>, s: &str) { let s = &s.as_bytes()[..s.len().min(255)]; b.push(s.len() as u8); b.extend_from_slice(s); }
 struct Rd<'a> { b: &'a [u8], p: usize }
@@ -68,6 +88,7 @@ impl Header {
         b.extend((self.presets.len() as u16).to_le_bytes());
         for (n, l) in &self.presets { put_str(&mut b, n); b.extend((l.len() as u16).to_le_bytes()); for c in l { b.extend(c.to_le_bytes()); } }
         b.extend(self.spatial_off.to_le_bytes()); b.extend(self.spatial_len.to_le_bytes());
+        if self.profile >= crate::PROFILE_V24 { b.extend((self.solve.len() as u16).to_le_bytes()); for s in &self.solve { b.extend(s.channel.to_le_bytes()); b.push(s.side); for g in &s.gq { b.extend(g.to_le_bytes()); } } }
         let hl = b.len() as u32; b[8..12].copy_from_slice(&hl.to_le_bytes()); b
     }
     pub fn from_bytes(b: &[u8]) -> Result<Header> {
@@ -75,7 +96,7 @@ impl Header {
         if r.take(4)? != MAGIC { return err("not a .upa file"); }
         let ver = r.u16()?; if ver != 1 { return err("unsupported .upa version"); } r.u16()?; r.u32()?;
         let sample_rate = r.u32()?; let format = r.u8()?; let profile = r.u8()?; let channels = r.u16()?;
-        if profile != crate::PROFILE_LPC_RANS && profile != crate::PROFILE_LPC_RANS_V11 && profile != crate::PROFILE_V12 && profile != crate::PROFILE_V2 { return err("unsupported codec profile"); }
+        if profile != crate::PROFILE_LPC_RANS && profile != crate::PROFILE_LPC_RANS_V11 && profile != crate::PROFILE_V12 && profile != crate::PROFILE_V2 && profile != crate::PROFILE_V24 { return err("unsupported codec profile"); }
         let frame_size = r.u32()?; let frames_per_seg = r.u32()?; let total_samples = r.u64()?; let nseg = r.u32()?;
         let root_mode = r.u8()?; let root_a = r.u16()?; let root_b = r.u16()?; let root_pred = r.u8()? != 0;
         let nb = r.u32()? as usize; let mut branches = Vec::new();
@@ -83,6 +104,10 @@ impl Header {
         let np = r.u16()? as usize; let mut presets = Vec::new();
         for _ in 0..np { let n = r.s()?; let k = r.u16()? as usize; let mut l = Vec::new(); for _ in 0..k { l.push(r.u16()?); } presets.push((n, l)); }
         let spatial_off = r.u64()?; let spatial_len = r.u64()?;
+        let mut solve = Vec::new();
+        if profile >= crate::PROFILE_V24 { let ns = r.u16()? as usize; if ns > 2 { return err("solve table"); }
+            for _ in 0..ns { let channel = r.u16()?; let side = r.u8()?; let mut gq = Vec::with_capacity(channels as usize); for _ in 0..channels { gq.push(r.u32()? as i32); }
+                if channel >= channels || side > 1 || gq[channel as usize] == 0 { return err("bad solve entry"); } solve.push(Solve { channel, side, gq }); } }
         if frame_size == 0 || frames_per_seg == 0 { return err("bad frame size"); }
         // v1.1 hardening: bound every size before anything is allocated from it
         if frame_size > 1 << 20 || frames_per_seg > 1 << 16 || channels == 0 || channels > 4096 || branches.is_empty() || branches.len() > 8192 { return err("header limits"); }
@@ -93,9 +118,11 @@ impl Header {
         if sample_rate == 0 || sample_rate > 16_000_000 { return err("bad sample rate"); }
         if branches[0].kind != BR_ROOT { return err("first branch must be the stereo root"); }
         for b in &branches { if b.kind > BR_SPATIAL || (b.kind != BR_ROOT && b.channel >= channels) { return err("bad branch"); } }
+        for s in &solve { if !(root_mode == ROOT_DOWNMIX || root_mode == ROOT_DOWNMIX_I24) || !root_pred || !branches.iter().any(|b| b.kind == BR_CHANNEL && b.channel == s.channel)
+            || solve.iter().filter(|t| t.channel == s.channel || t.side == s.side).count() != 1 { return err("bad solve entry"); } }
         let seg = frame_size as u64 * frames_per_seg as u64;
         if total_samples > 1 << 40 || nseg as u64 != (total_samples + seg - 1) / seg { return err("segment count mismatch"); }
-        Ok(Header { sample_rate, format, profile, channels, frame_size, frames_per_seg, total_samples, nseg, root_mode, root_a, root_b, root_pred, branches, presets, spatial_off, spatial_len })
+        Ok(Header { sample_rate, format, profile, channels, frame_size, frames_per_seg, total_samples, nseg, root_mode, root_a, root_b, root_pred, branches, presets, spatial_off, spatial_len, solve })
     }
 }
 
@@ -239,6 +266,26 @@ fn h_i(mut h: u64, x: &[i64]) -> u64 { for &v in x { h = (h ^ (v as u64)).wrappi
 fn h_f(mut h: u64, x: &[u32]) -> u64 { for &v in x { h = (h ^ v as u64).wrapping_mul(HP); } h }
 fn fold(hs: &[u64]) -> u32 { let mut s = H0; for &h in hs { s = (s ^ h).wrapping_mul(HP).rotate_left(17); } (s ^ (s >> 32)) as u32 }
 
+fn chref(c: &Chan) -> ChRef<'_> { match c { Chan::I(v) => ChRef::I(v), Chan::F(v) => ChRef::F(v) } }
+/// v2.4: true when a needed Level 2 channel is root-solved (it then needs the root and every other channel).
+pub fn hdr_solve_needs(h: &Header, need: &[bool]) -> bool { h.branches.iter().enumerate().any(|(b, br)| need[b] && br.kind == BR_CHANNEL && h.solve.iter().any(|s| s.channel == br.channel)) }
+fn seg_energy(sg: &Seg, e: &mut [f64]) { match sg { Seg::I(v) => for (c, x) in v.iter().enumerate() { e[c] += x.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>(); },
+    Seg::F(v) => for (c, x) in v.iter().enumerate() { e[c] += x.iter().map(|&b| { let a = f32::from_bits(b) as f64; if a.is_finite() { a * a } else { 0.0 } }).sum::<f64>(); } } }
+/// v2.4: pick root-solved channels. Score = log(rms_c * g_c) (bits saved grow with level and gain). Ordered pair (first, second) needs first.gq[second] == 0.
+fn choose_solve(d: &Downmix, energy: &[f64], is_int: bool) -> Vec<Solve> {
+    let nch = energy.len(); if nch < 3 { return vec![]; }
+    let scale = if is_int { d.master * 16777216.0 } else { d.master * 2.0 };
+    let gq: Vec<Vec<i32>> = (0..2).map(|s| (0..nch).map(|k| { let g = if s == 0 { d.stat[k].0 } else { d.stat[k].1 }; let q = (g * scale).round(); if q.abs() < 2147483647.0 { q as i32 } else { 0 } }).collect()).collect();
+    let sc = |s: usize, c: usize| -> Option<f64> { let g = gq[s][c] as f64 / scale; if gq[s][c] <= 0 || energy[c] <= 0.0 || g < 0.2 { None } else { Some((energy[c].sqrt() * g).ln()) } };
+    let mut best: Option<(f64, Vec<Solve>)> = None;
+    for s1 in 0..2 { for c1 in 0..nch { let Some(a) = sc(s1, c1) else { continue };
+        let one = vec![Solve { channel: c1 as u16, side: s1 as u8, gq: gq[s1].clone() }];
+        if best.as_ref().map_or(true, |b| b.1.len() < 2 && a > b.0) { best = Some((a, one.clone())); }
+        let s2 = 1 - s1; for c2 in 0..nch { if c2 == c1 || gq[s1][c2] != 0 { continue; } let Some(b2) = sc(s2, c2) else { continue };
+            let mut two = one.clone(); two.push(Solve { channel: c2 as u16, side: s2 as u8, gq: gq[s2].clone() });
+            if best.as_ref().map_or(true, |b| b.1.len() < 2 || a + b2 > b.0) { best = Some((a + b2, two)); } } } }
+    best.map(|b| b.1).unwrap_or_default()
+}
 /// Encode a WAV file. With material_tuning (any --level), runs the level's v2.3.1 plans for this input and keeps the smallest.
 pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeStats> {
     if !o.material_tuning { return encode_file_raw(inp, outp, o); }
@@ -289,21 +336,26 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let leaf_chans: Vec<u16> = sp.as_ref().map(|s| s.leaf_channels()).unwrap_or_default();
     for &c in &leaf_chans { branches.push(Branch { kind: BR_SPATIAL, level: 3, channel: c, parent: ch_branch[c as usize], name: format!("L3 spatial ch{}", c) }); }
     let mut dm = if root_mode == ROOT_DOWNMIX || root_mode == ROOT_DOWNMIX_I24 { Some(Downmix::new(nch, &o.layout_az, sp.as_ref())) } else { None };
+    let mut energy = vec![0f64; nch];
     if let Some(d) = &mut dm { if is_int {
         d.master = 1.0; let mut peak = 0f64;
         for s in 0..nseg as u64 { let st = s * seg; let cnt = (total - st).min(seg) as usize; let sg = rdr.read_seg(st, cnt, th)?; let (l, r) = d.mix(&sg, st, cnt, sr, th);
-            for v in l.iter().chain(r.iter()) { peak = peak.max(v.abs()); } }
+            seg_energy(&sg, &mut energy); for v in l.iter().chain(r.iter()) { peak = peak.max(v.abs()); } }
         d.master = if peak > 0.0 { (8388607.0 * 0.98 / peak).min(1.0) } else { 1.0 };
     } else if root_mode == ROOT_DOWNMIX_I24 {
         // float sources: full scale 1.0 -> 2^23 (exact 24-bit grid), attenuated only if the mix would clip
         d.master = 1.0; let mut peak = 0f64;
         for s in 0..nseg as u64 { let st = s * seg; let cnt = (total - st).min(seg) as usize; let sg = rdr.read_seg(st, cnt, th)?; let (l, r) = d.mix(&sg, st, cnt, sr, th);
-            for v in l.iter().chain(r.iter()) { if v.is_finite() { peak = peak.max(v.abs()); } } }
+            seg_energy(&sg, &mut energy); for v in l.iter().chain(r.iter()) { if v.is_finite() { peak = peak.max(v.abs()); } } }
         d.master = 8388608.0 * if peak > 0.98 { 0.98 / peak } else { 1.0 };
     } }
+    // v2.4: root-solved channels (SPEC 9.1). Up to two, ordered so the first never depends on the second.
+    let solve: Vec<Solve> = match &dm { Some(d) if o.root_pred && std::env::var_os("UPA_NO_SOLVE").is_none() && frame::STATEFUL.load(std::sync::atomic::Ordering::Relaxed)
+        && (is_int || frame::FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed)) && d.dynm.iter().all(|x| x.is_none()) => choose_solve(d, &energy, is_int), _ => vec![] };
     let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
     let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_V2, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
-        total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, root_pred: o.root_pred && (is_int || root_mode == ROOT_DOWNMIX_I24) && root_mode != ROOT_MONO, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
+        total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, solve: solve.clone(), root_pred: o.root_pred && (is_int || root_mode == ROOT_DOWNMIX_I24) && root_mode != ROOT_MONO, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
+    if !solve.is_empty() { hdr.profile = crate::PROFILE_V24; }
     let hb = hdr.to_bytes(); let il = hdr.index_len();
     let mut file = File::create(outp)?; file.write_all(&hb)?; file.write_all(&vec![0u8; il])?;
     let mut pos = (hb.len() + il) as u64;
@@ -349,6 +401,8 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
                 (RootSig::I(l, r), Seg::I(v)) => if b == 0 {
                     frame::encode_root_chain_t(l, r, fs, &window, mo, ip, o.stereo_search, true, inner).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &r[a..e])) }).collect::<Vec<_>>()
                 } else { let c = brs[b].channel as usize; let rt = if rp { Some([&l[..], &r[..]]) } else { None };
+                    let sv = solve.iter().position(|s| s.channel as usize == c).map(|q| { let s = &solve[q]; solve_signal(s, if s.side == 0 { l } else { r }, &|k| Some(ChRef::I(&v[k][..])), false) });
+                    let rt = match &sv { Some(s) => Some([&s[..], &s[..]]), None => rt };
                     let fv = frame::encode_chain(&v[c], rt, fs, &window, mo, ip); debug_assert_eq!(fv.len(), nfr);
                     fv.into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(H0, &v[c][a..e])) }).collect() },
                 _ => unreachable!(),
@@ -363,7 +417,10 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
             (RootSig::F(l, _), _) if b == 0 && root_mode == ROOT_MONO => frame::encode_float_chain(l, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(h_f(H0, &l[a..e]), &l[a..e])) }).collect(),
             (RootSig::I(l, r), _) if b == 0 => frame::encode_root_chain_t(l, r, fs, &window, mo, fp, o.stereo_search, true, 1).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &r[a..e])) }).collect(),
             (RootSig::F(l, r), _) if b == 0 => frame::encode_root_float_chain(l, r, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(h_f(H0, &l[a..e]), &r[a..e])) }).collect(),
-            (_, Seg::F(v)) => { let c = branches[b].channel as usize; let rt = match (root, rp) { (RootSig::I(l, r), true) => Some([&l[..], &r[..]]), _ => None }; frame::encode_float_chain_r(&v[c], rt, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
+            (_, Seg::F(v)) => { let c = branches[b].channel as usize; let rt = match (root, rp) { (RootSig::I(l, r), true) => Some([&l[..], &r[..]]), _ => None };
+                let sv = match (root, solve.iter().position(|s| s.channel as usize == c)) { (RootSig::I(l, r), Some(q)) => { let s = &solve[q]; Some(solve_signal(s, if s.side == 0 { l } else { r }, &|k| Some(ChRef::F(&v[k][..])), true)) } _ => None };
+                let (rt, frac) = match &sv { Some(s) => (Some([&s[..], &s[..]]), SOLVE_FRAC_F32), None => (rt, 0) };
+                frame::encode_float_chain_rf(&v[c], rt, frac, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
             _ => unreachable!() } });
         per.into_iter().flatten().collect::<Vec<_>>() }).collect()
     } else { batch.iter().map(|(_, cnt, chans, root)| { let cnt = *cnt;
@@ -524,6 +581,7 @@ impl UpaFile {
         let any_ch = sel.iter().any(|s| matches!(s, Sel::Ch(_)));
         need[0] = sel.contains(&Sel::Root) || (hdr.root_pred && any_ch);
         for s in sel { if let Sel::Ch(c) = s { need[self.branch_of_channel(*c).unwrap()] = true; } }
+        if hdr_solve_needs(&hdr, &need) { for (b, br) in hdr.branches.iter().enumerate() { if br.kind == BR_CHANNEL || br.kind == BR_ROOT { need[b] = true; } } }
         let mut sst = None; let mut svals: Vec<Vec<i64>> = vec![];
         if want_spatial && hdr.spatial_len > 0 {
             let sb = self.read_at(hdr.spatial_off, hdr.spatial_len as usize)?; let st = spatial::parse_static(&sb)?;
@@ -633,6 +691,7 @@ impl UpaFile {
                     guard.1 = true; return Ok(Task::Root(Some((l, r))));
                 }
                 let k = ti - nr; let (i, bi) = (k % nsg, k / nsg); let (si, _, cnt, nfr, ent, blobs) = &segr[i]; let b = chbr[bi];
+                if hdr.solve.iter().any(|s| s.channel == hdr.branches[b].channel) { return Ok(Task::Br(Chan::I(vec![]))); } // v2.4: solved after the others
                 let blob = blobs[b].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("frame count"); }
                 let mut ctx = frame::Ctx::default(); let mut hs = vec![];
                 let mut acc = if flt { Chan::F(Vec::with_capacity(*cnt)) } else { Chan::I(Vec::with_capacity(*cnt)) };
@@ -651,6 +710,31 @@ impl UpaFile {
             });
             let mut roots: Vec<Option<(Chan, Chan)>> = Vec::with_capacity(nsg); let mut dec: Vec<Option<Chan>> = Vec::with_capacity(nsg * chb.len());
             for t in tasks { match t? { Task::Root(x) => { let ri = roots.len(); roots.push(if hints[ri].is_some() { hints[ri].take() } else { x }) }, Task::Half => {}, Task::Br(c) => dec.push(Some(c)) } }
+            // v2.4: root-solved channels, per segment, in solve-table order (SPEC 9.1)
+            let solved: Vec<(usize, usize)> = hdr.solve.iter().enumerate().filter_map(|(q, s)| chbr.iter().position(|&b| hdr.branches[b].channel == s.channel).map(|bi| (q, bi))).collect();
+            if !solved.is_empty() {
+                let roots_r = &roots; let dec_r = &dec; let solved_r = &solved;
+                let outs: Vec<Result<Vec<Chan>>> = par_map(nsg, threads, |i| -> Result<Vec<Chan>> {
+                    let (si, _, cnt, nfr, ent, blobs) = &segr[i];
+                    let (rl, rr) = match &roots_r[i] { Some((Chan::I(l), Chan::I(r))) => (l, r), _ => return err("solved channel needs the integer root") };
+                    let mut done: Vec<(usize, Chan)> = vec![];
+                    for &(q, bi) in solved_r { let sv = &hdr.solve[q]; let b = chbr[bi];
+                        let s = { let get = |k: usize| { let bk = boc.get(k).copied().flatten()?; let pk = chbr.iter().position(|&x| x == bk)?;
+                                if let Some((_, c)) = done.iter().find(|(p, _)| *p == pk) { return Some(chref(c)); } dec_r[pk * nsg + i].as_ref().map(chref) };
+                            solve_signal(sv, if sv.side == 0 { rl } else { rr }, &get, flt) };
+                        let blob = blobs[b].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("frame count"); }
+                        let mut ctx = frame::Ctx::default(); let mut hs = vec![];
+                        let mut acc = if flt { Chan::F(Vec::with_capacity(*cnt)) } else { Chan::I(Vec::with_capacity(*cnt)) };
+                        for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs); let a = fi * fs; if s.len() < a + n { return err("solve length"); } let sl = &s[a..a + n];
+                            match &mut acc { Chan::F(v) => { let x = frame::decode_float_frame_ctx_rf(d, n, &mut ctx, Some([sl, sl]), SOLVE_FRAC_F32)?; hs.push(h_f(H0, &x)); v.extend(x); }
+                                Chan::I(v) => { let x = frame::decode_int_frame_ctx(d, n, Some([sl, sl]), &mut ctx)?; hs.push(h_i(H0, &x)); v.extend(x); } } }
+                        if fold(&hs) != ent[b].1 { return err(format!("checksum mismatch: segment {} branch {}", si, b)); }
+                        done.push((bi, acc));
+                    }
+                    Ok(done.into_iter().map(|x| x.1).collect())
+                });
+                for (i, o) in outs.into_iter().enumerate() { for (j, c) in o?.into_iter().enumerate() { dec[solved[j].1 * nsg + i] = Some(c); } }
+            }
             Ok((segs, roots, dec)) };
             let prev = pending.take();
             let res = overlap(threads, work, || -> Result<()> { if let Some(p) = prev { assemble(p)?; } Ok(()) });
@@ -670,6 +754,7 @@ impl UpaFile {
         let any_ch = sel.iter().any(|s| matches!(s, Sel::Ch(_)));
         need[0] = sel.contains(&Sel::Root) || (self.hdr.root_pred && any_ch);
         for s in sel { if let Sel::Ch(c) = s { match self.branch_of_channel(*c) { Some(b) => need[b] = true, None => return err(format!("no such channel {}", c)) } } }
+        if hdr_solve_needs(&self.hdr, &need) { for (b, br) in self.hdr.branches.iter().enumerate() { if br.kind == BR_CHANNEL || br.kind == BR_ROOT { need[b] = true; } } }
         Ok(need)
     }
     /// Samples per channel in segment seg.
@@ -699,7 +784,7 @@ pub fn decode_upafile_to_file(u: &mut UpaFile, out: &str, sel: &[Sel], raw: bool
     let st = u.decode(sel, threads, false, &mut |_, chs| { buf.clear(); if b16 { interleave16(chs, &mut buf) } else { interleave(chs, &mut buf) }; w.write_all(&buf)?; Ok(()) })?;
     w.flush()?; Ok(st)
 }
-fn dummy_header() -> Header { Header { sample_rate: 0, format: 0, profile: 1, channels: 0, frame_size: 1, frames_per_seg: 1, total_samples: 0, nseg: 0, root_mode: 0, root_a: 0, root_b: 0, root_pred: false, branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 } }
+fn dummy_header() -> Header { Header { sample_rate: 0, format: 0, profile: 1, channels: 0, frame_size: 1, frames_per_seg: 1, total_samples: 0, nseg: 0, root_mode: 0, root_a: 0, root_b: 0, root_pred: false, solve: vec![], branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 } }
 
 /// Interleave decoded channels to little-endian PCM bytes (24-bit int or 32-bit float).
 pub fn interleave(chs: &[Chan], out: &mut Vec<u8>) {

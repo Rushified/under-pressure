@@ -31,3 +31,5 @@ pub const PROFILE_V12: u8 = 0x03;
 /// v2.3.1 bitstream: adds the stereo-root wasted-LSB pre-shift (root mode byte = stereo mode | k << 3) and mode-9 float
 /// chains inside float stereo roots. 2.3.1 decoders read profiles 0x01-0x04; older decoders reject 0x04 files cleanly.
 pub const PROFILE_V2: u8 = 0x04;
+/// v2.4 bitstream: adds root-solved Level 2 channels (header solve table, SPEC 9.1). 2.4 decoders read 0x01-0x05.
+pub const PROFILE_V24: u8 = 0x05;

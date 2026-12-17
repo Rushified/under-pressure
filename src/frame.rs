@@ -687,9 +687,12 @@ pub static FLOAT_CHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Float integer-part chains use EncodeOptions::float_lms_presets (short cascades: the long ones cost 2x encode / 1.3x decode for <0.05% on noise-like float stems).
 pub fn encode_float_chain(x: &[u32], fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> { encode_float_chain_r(x, None, fs, window, mo, presets) }
 /// v2.3.1 (profile 0x04): map an int24-grid root (v / 2^23) into a float chain's integer-part domain (emax): r * 2^(127 - emax).
+/// v2.4: like root_to_float_domain for a root on a finer grid (v / 2^(23 + frac)).
+pub fn root_to_float_domain_f(r: &[i64], emax: u32, frac: u32) -> Vec<i64> { if frac == 0 { return root_to_float_domain(r, emax); } let k = 127i64 - emax as i64 - frac as i64; if k >= 0 { let k = (k as u32).min(40); r.iter().map(|&v| v.wrapping_shl(k)).collect() } else { let k = ((-k) as u32).min(63); r.iter().map(|&v| v >> k).collect() } }
 pub fn root_to_float_domain(r: &[i64], emax: u32) -> Vec<i64> { if emax <= 127 { let k = (127 - emax).min(40); r.iter().map(|&v| v.wrapping_shl(k)).collect() } else { let k = (emax - 127).min(63); r.iter().map(|&v| v >> k).collect() } }
 /// Float chain whose integer part may use the int24 downmix root (ROOT_DOWNMIX_I24 files) as its per-frame root predictor.
-pub fn encode_float_chain_r(x: &[u32], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
+pub fn encode_float_chain_r(x: &[u32], root: Option<[&[i64]; 2]>, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> { encode_float_chain_rf(x, root, 0, fs, window, mo, presets) }
+pub fn encode_float_chain_rf(x: &[u32], root: Option<[&[i64]; 2]>, frac: u32, fs: usize, window: &[f64], mo: usize, presets: &[u8]) -> Vec<Vec<u8>> {
     let n = x.len(); let nfr = (n + fs - 1) / fs;
     let stateless = || (0..nfr).map(|k| { let a = k * fs; let e = (a + fs).min(n); encode_float_frame(&x[a..e], window, mo) }).collect::<Vec<_>>();
     if !FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed) || !STATEFUL.load(std::sync::atomic::Ordering::Relaxed) || x.iter().all(|&b| b == 0) { return stateless(); }
@@ -697,7 +700,7 @@ pub fn encode_float_chain_r(x: &[u32], root: Option<[&[i64]; 2]>, fs: usize, win
     for &b in x { let e = (b >> 23) & 0xff; if e == 255 || (e == 0 && (b & 0x7fffff) != 0) { return stateless(); } if e > emax { emax = e; } }
     if emax == 0 { return stateless(); }
     let v: Vec<i64> = x.iter().map(|&b| { let e = (b >> 23) & 0xff; if e == 0 { return 0; } let d = emax - e; let m = (b & 0x7fffff) | 0x800000; let i = if d >= 24 { 0 } else { (m >> d) as i64 }; if b >> 31 == 1 { -i } else { i } }).collect();
-    let rs = root.map(|r| [root_to_float_domain(r[0], emax), root_to_float_domain(r[1], emax)]);
+    let rs = root.map(|r| [root_to_float_domain_f(r[0], emax, frac), root_to_float_domain_f(r[1], emax, frac)]);
     let bodies = encode_chain_p(&v, rs.as_ref().map(|r| [&r[0][..], &r[1][..]]), fs, window, mo, presets);
     let out: Vec<Vec<u8>> = bodies.into_iter().enumerate().map(|(k, body)| {
         let a = k * fs; let e = (a + fs).min(n);
@@ -709,12 +712,13 @@ pub fn encode_float_chain_r(x: &[u32], root: Option<[&[i64]; 2]>, fs: usize, win
     out
 }
 pub fn decode_float_frame_ctx(d: &[u8], n: usize, ctx: &mut Ctx) -> Result<Vec<u32>> { decode_float_frame_ctx_r(d, n, ctx, None) }
-pub fn decode_float_frame_ctx_r(d: &[u8], n: usize, ctx: &mut Ctx, root: Option<[&[i64]; 2]>) -> Result<Vec<u32>> {
+pub fn decode_float_frame_ctx_r(d: &[u8], n: usize, ctx: &mut Ctx, root: Option<[&[i64]; 2]>) -> Result<Vec<u32>> { decode_float_frame_ctx_rf(d, n, ctx, root, 0) }
+pub fn decode_float_frame_ctx_rf(d: &[u8], n: usize, ctx: &mut Ctx, root: Option<[&[i64]; 2]>, frac: u32) -> Result<Vec<u32>> {
     if d.first() != Some(&9) { *ctx = Ctx::default(); return decode_float_frame(d, n); }
     if d.len() < 2 { return err("float frame"); }
     let emax = d[1] as u32; if emax == 0 || emax == 255 { return err("float exponent"); }
     let mut pos = 2; let bl = get_uv(d, &mut pos)? as usize; if pos + bl > d.len() || bl == 0 { return err("float body eof"); }
-    let rs = match root { Some(r) => { if r[0].len() != n || r[1].len() != n { return err("root length"); } Some([root_to_float_domain(r[0], emax), root_to_float_domain(r[1], emax)]) } None => None };
+    let rs = match root { Some(r) => { if r[0].len() != n || r[1].len() != n { return err("root length"); } Some([root_to_float_domain_f(r[0], emax, frac), root_to_float_domain_f(r[1], emax, frac)]) } None => None };
     let v = decode_int_frame_ctx(&d[pos..pos + bl], n, rs.as_ref().map(|r| [&r[0][..], &r[1][..]]), ctx)?; pos += bl;
     let mut br = BitReader::new(&d[pos..]); let mut out = Vec::with_capacity(n);
     for &vi in &v {
