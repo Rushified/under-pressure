@@ -135,6 +135,10 @@ same with one emax per (branch, segment) and a mode-8 chain body: `[9][emax][uv 
 The static blob holds the JSON template (numbers replaced by series references), metadata rate and series descriptors
 (object, key, channel, decimals, style, length). Each Level 3 leaf blob per segment holds the integer series of that
 segment, order-2 predicted and rANS coded. A full decode rebuilds the JSON byte-identically when the source was canonical.
+Segment s covers series indices [floor(s·seg·rate/sr), floor((s+1)·seg·rate/sr)), clamped to the series length. Since 2.4 the last
+segment's range always ends at the series length, so values past the audio end (such as a final keyframe at t = end) are kept;
+earlier encoders dropped them silently. Any file that round-tripped before decodes identically under this rule. A non-canonical
+JSON (extra whitespace) decodes as the canonical compact form with equal content.
 
 ## 7. Conformance
 `conformance/vectors/` holds golden files (native 16-bit stereo, 16-in-24 stereo, 16-bit mono root, 24/48 stereo, 5.1 24/48,
