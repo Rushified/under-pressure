@@ -4,7 +4,7 @@
 #   + Audio Unit (macOS, Xcode):    -G Xcode -DUPA_BUILD_AU=ON
 # The C SDK (../../sdk/c) is added as a subdirectory and provides UnderPressure::underpressure.
 cmake_minimum_required(VERSION 3.20)
-project(UnderPressurePlugins VERSION 1.2.1 LANGUAGES C)
+project(UnderPressurePlugins VERSION 2.3.1 LANGUAGES C)
 
 option(UPA_BUILD_CLAP "Build UnderPressurePlayer.clap" ON)
 option(UPA_BUILD_CLAP_TEST "Build the CLAP host test harness (Linux/glibc)" ON)

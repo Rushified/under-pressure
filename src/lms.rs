@@ -2,9 +2,26 @@
 //! the dot product is a wrapping i32 sum of i16 x i16 products (pmaddwd / i32x4.dot_i16x8_s semantics), so SSE2, AVX2,
 //! WASM SIMD128 and scalar builds are bit-identical. One contiguous history slice per stage, no per-sample copies.
 /// (taps, shift, mu) per stage, applied in order on the LPC residual.
-pub const PRESETS7: [&[(usize, u32, i16)]; 8] = [&[(16, 14, 16)], &[(32, 14, 6)], &[(32, 14, 6), (16, 14, 24)], &[(256, 14, 1), (16, 14, 16)], &[(8, 14, 48)], &[(256, 14, 1), (32, 14, 6), (4, 14, 64)], &[(512, 14, 1), (32, 14, 6), (4, 14, 64)], &[(1024, 15, 1), (256, 14, 1), (16, 14, 16)]];
+pub const PRESETS7: [&[(usize, u32, i16)]; 15] = [&[(16, 14, 16)], &[(32, 14, 6)], &[(32, 14, 6), (16, 14, 24)], &[(256, 14, 1), (16, 14, 16)], &[(8, 14, 48)], &[(256, 14, 1), (32, 14, 6), (4, 14, 64)], &[(512, 14, 1), (32, 14, 6), (4, 14, 64)], &[(1024, 15, 1), (256, 14, 1), (16, 14, 16)],
+    // v2.3.1 round 3 (profile 0x04 only; 0x01-0x03 files use 1-8): deeper / finer cascades
+    &[(256, 14, 1), (32, 14, 6), (16, 14, 16), (4, 14, 64)],
+    &[(1024, 15, 1), (256, 14, 1), (32, 14, 6), (16, 14, 16), (2, 14, 96)],
+    &[(2048, 16, 1), (256, 14, 1), (16, 14, 16)],
+    &[(512, 14, -8), (32, 10, -8), (16, 10, -8)],                       // 12 (R5: magnitude-adaptive steps, mu < 0)
+    &[(256, 13, -8), (32, 10, -8), (16, 11, -8)],                       // 13 (R6: medium magnitude-adaptive, used by 16-bit fast/default)
+    &[(1024, 15, -8), (256, 13, -8), (32, 10, -8), (16, 11, -8)],       // 14 (R5)
+    &[(2048, 16, -8), (512, 14, -8), (32, 10, -8), (16, 11, -8)]];      // 15 (R5)
 #[inline(always)] fn sat(v: i64) -> i16 { v.clamp(-32768, 32767) as i16 }
 #[inline(always)] fn sgn(v: i64) -> i16 { (v > 0) as i16 - (v < 0) as i16 }
+/// v2.3.1 round 5 (profile 0x04, mu < 0): magnitude-adaptive step (Monkey's-Audio-style NN filter adaptation). The adapt
+/// value of a new history sample is sgn(x)·m·{4 if |x| > 3·avg, 2 if |x| > (4·avg)/3, 1 if x != 0, else 0} with m = -mu,
+/// avg += (|x| - avg) / 16 (integer, truncating). After each update the adapt values 1, 2 and 8 samples back are halved
+/// (arithmetic shift).
+#[inline(always)] fn mac_delta(x: i64, avg: &mut i64, m: i16) -> i16 {
+    let ax = (x.unsigned_abs().min(1 << 40)) as i64; let v = *avg;
+    let d = if ax > v.saturating_mul(3) { m.wrapping_mul(4) } else if ax > v.saturating_mul(4) / 3 { m.wrapping_mul(2) } else if ax > 0 { m } else { 0 };
+    *avg = v + (ax - v) / 16; d.wrapping_mul(sgn(x))
+}
 #[inline(always)] fn dot_s(w: &[i16], h: &[i16]) -> i32 { let mut s = 0i32; for k in 0..w.len() { s = s.wrapping_add(w[k] as i32 * h[k] as i32); } s }
 #[inline(always)] fn upd_s(w: &mut [i16], a: &[i16], neg: bool) { if neg { for k in 0..w.len() { w[k] = w[k].wrapping_sub(a[k]); } } else { for k in 0..w.len() { w[k] = w[k].wrapping_add(a[k]); } } }
 
@@ -18,7 +35,7 @@ pub const PRESETS7: [&[(usize, u32, i16)]; 8] = [&[(16, 14, 16)], &[(32, 14, 6)]
 
 macro_rules! stage_loop { ($name:ident, $dot:path, $upd:path, $fus:path $(, #[$attr:meta])?) => {
     $(#[$attr])? #[allow(unused_unsafe)]
-    unsafe fn $name(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+    unsafe fn $name(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
         let n = inp.len(); if n == 0 { return; }
         let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
         // acc = dot(weights after sample i-1's update, h[i..i + taps]); the update for sample i is fused with the dot for i + 1
@@ -27,9 +44,10 @@ macro_rules! stage_loop { ($name:ident, $dot:path, $upd:path, $fus:path $(, #[$a
             let p = (acc >> sh) as i64;
             let (x, e) = if undo { let e = inp[i]; (e.wrapping_add(p), e) } else { let x = inp[i]; (x, x.wrapping_sub(p)) };
             out[i] = if undo { x } else { e };
-            h[i + taps] = sat(x); a[i + taps] = sgn(x) * mu;
+            h[i + taps] = sat(x); a[i + taps] = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
             if i + 1 < n { acc = unsafe { $fus(w, &a[i..i + taps], &h[i + 1..i + 1 + taps], sgn(e)) }; }
             else if e != 0 { unsafe { $upd(w, &a[i..i + taps], e < 0) } }
+            if mu < 0 { let j = i + taps; a[j - 1] >>= 1; a[j - 2] >>= 1; if j >= 8 { a[j - 8] >>= 1; } }
         }
     } } }
 #[inline(always)] unsafe fn dot_sc(w: &[i16], h: &[i16]) -> i32 { dot_s(w, h) }
@@ -117,35 +135,63 @@ mod wsimd {
 }
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] stage_loop!(run_wasm, wsimd::dot, wsimd::upd, wsimd::fus);
 
+/// v2.3.1 ARM NEON kernels (aarch64 always has NEON). Same wrapping i16 x i16 -> i32 lane sums as SSE2/AVX2/WASM
+/// (vmlal_s16 is modular per lane and wrapping addition is associative), so every build stays bit-identical.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+    #[inline(always)] pub unsafe fn dot(w: &[i16], h: &[i16]) -> i32 {
+        let n = w.len(); let h = &h[..n]; let mut acc = vdupq_n_s32(0); let mut k = 0;
+        while k + 8 <= n { let a = vld1q_s16(w.as_ptr().add(k)); let b = vld1q_s16(h.as_ptr().add(k));
+            acc = vmlal_s16(acc, vget_low_s16(a), vget_low_s16(b)); acc = vmlal_high_s16(acc, a, b); k += 8; }
+        let mut s = vaddvq_s32(acc); while k < n { s = s.wrapping_add(w[k] as i32 * h[k] as i32); k += 1; } s
+    }
+    #[inline(always)] pub unsafe fn upd(w: &mut [i16], a: &[i16], neg: bool) {
+        let n = w.len(); let a = &a[..n]; let mut k = 0;
+        while k + 8 <= n { let x = vld1q_s16(w.as_ptr().add(k)); let y = vld1q_s16(a.as_ptr().add(k));
+            vst1q_s16(w.as_mut_ptr().add(k), if neg { vsubq_s16(x, y) } else { vaddq_s16(x, y) }); k += 8; }
+        while k < n { w[k] = if neg { w[k].wrapping_sub(a[k]) } else { w[k].wrapping_add(a[k]) }; k += 1; }
+    }
+    #[inline(always)] pub unsafe fn fus(w: &mut [i16], a: &[i16], h: &[i16], s: i16) -> i32 {
+        let n = w.len(); let (a, h) = (&a[..n], &h[..n]); let sv = vdupq_n_s16(s); let mut acc = vdupq_n_s32(0); let mut k = 0;
+        while k + 8 <= n { let x = vmlaq_s16(vld1q_s16(w.as_ptr().add(k)), vld1q_s16(a.as_ptr().add(k)), sv); vst1q_s16(w.as_mut_ptr().add(k), x);
+            let b = vld1q_s16(h.as_ptr().add(k)); acc = vmlal_s16(acc, vget_low_s16(x), vget_low_s16(b)); acc = vmlal_high_s16(acc, x, b); k += 8; }
+        let mut r = vaddvq_s32(acc);
+        while k < n { let v = w[k].wrapping_add(a[k].wrapping_mul(s)); w[k] = v; r = r.wrapping_add(v as i32 * h[k] as i32); k += 1; } r
+    }
+}
+#[cfg(target_arch = "aarch64")] stage_loop!(run_neon, neon::dot, neon::upd, neon::fus);
+
 /// Dispatch one stage run to the widest exact kernel available.
-fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
     #[cfg(target_arch = "x86_64")] {
         static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) { unsafe { run_avx2(inp, out, taps, sh, mu, undo, w, h, a) }; return; }
-        unsafe { run_sse2(inp, out, taps, sh, mu, undo, w, h, a) }; return;
+        if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) { unsafe { run_avx2(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return; }
+        unsafe { run_sse2(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return;
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] { unsafe { run_wasm(inp, out, taps, sh, mu, undo, w, h, a) }; return; }
-    #[allow(unreachable_code)] unsafe { run_scalar(inp, out, taps, sh, mu, undo, w, h, a) }
+    #[cfg(target_arch = "aarch64")] { if std::env::var("UPA_NO_NEON").is_err() { unsafe { run_neon(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return; } }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] { unsafe { run_wasm(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return; }
+    #[allow(unreachable_code)] unsafe { run_scalar(inp, out, taps, sh, mu, undo, w, h, a, avg) }
 }
 /// One stage over a whole frame (state reset per frame). inp/out may not alias.
 pub fn stage(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool) {
     let n = inp.len(); let mut w = vec![0i16; taps]; let mut h = vec![0i16; taps + n]; let mut a = vec![0i16; taps + n];
-    run(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a)
+    run(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a, &mut 0)
 }
 /// v1.1 frame mode 8: carried LMS stage state (weights + the last `taps` saturated inputs) across frames of one segment.
 #[derive(Clone, Debug)]
-pub struct St { pub w: Vec<i16>, pub h: Vec<i16> }
-impl St { pub fn new(taps: usize) -> St { St { w: vec![0; taps], h: vec![0; taps] } } }
+pub struct St { pub w: Vec<i16>, pub h: Vec<i16>, pub a: Vec<i16>, pub avg: i64 }
+impl St { pub fn new(taps: usize) -> St { St { w: vec![0; taps], h: vec![0; taps], a: vec![0; taps], avg: 0 } } }
 /// Same as `stage` but continues from (and updates) `st`; running frame by frame is bit-identical to one run over the concatenation.
 pub fn stage_st(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, st: &mut St) {
     let n = inp.len(); let mut h = Vec::with_capacity(taps + n); h.extend_from_slice(&st.h); h.resize(taps + n, 0);
-    let mut a: Vec<i16> = Vec::with_capacity(taps + n); a.extend(st.h.iter().map(|&v| ((v > 0) as i16 - (v < 0) as i16) * mu)); a.resize(taps + n, 0);
-    run(inp, out, taps, sh, mu, undo, &mut st.w, &mut h, &mut a); st.h.copy_from_slice(&h[n..n + taps]);
+    let mut a: Vec<i16> = Vec::with_capacity(taps + n); a.extend_from_slice(&st.a); a.resize(taps + n, 0); // carried adapt values (== sgn(h)·mu for mu >= 0)
+    run(inp, out, taps, sh, mu, undo, &mut st.w, &mut h, &mut a, &mut st.avg); st.h.copy_from_slice(&h[n..n + taps]); st.a.copy_from_slice(&a[n..n + taps]);
 }
 /// Scalar reference (used by tests to prove SIMD == scalar).
 pub fn stage_scalar(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool) {
     let n = inp.len(); let mut w = vec![0i16; taps]; let mut h = vec![0i16; taps + n]; let mut a = vec![0i16; taps + n];
-    unsafe { run_scalar(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a) }
+    unsafe { run_scalar(inp, out, taps, sh, mu, undo, &mut w, &mut h, &mut a, &mut 0) }
 }
 pub fn apply(e1: &[i64], preset: u8) -> Vec<i64> {
     let mut t = e1.to_vec(); let mut o = vec![0i64; e1.len()];

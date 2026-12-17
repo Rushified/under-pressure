@@ -1,0 +1,20 @@
+# Changelog
+
+## [2.3.1] - unreleased
+
+Profile 0x04 (unreleased until now). The decoder still reads profiles 0x01-0x03.
+
+### Presets
+- **fast**: 16-bit specialist with fast decode (long 170.7 ms frames, LMS presets 1-8 plus the medium 256-tap magnitude-adaptive preset 13).
+- **default**: all-rounder for all materials (16-bit uses the fast 16-bit path with presets 1-6 and 13; 24-bit uses 20 ms frames; float/spatial use float-chain stereo roots).
+- **max**: smallest files; tries several encoder plans (frame geometries, LMS presets 1-15, stereo pairing search) and keeps the smallest. Slow to encode.
+
+### Format (profile 0x04)
+- Stereo-root wasted-LSB pre-shift, float stereo-root chains, stereo-root inter-channel prediction (JX), JX with both root channels, magnitude-adaptive LMS stages, sparse-value frame mode 12. See SPEC.md section 8.
+
+### Encoder
+- Material-targeted plans per level; int24 downmix root for float/spatial files.
+- Round 9: at `max`, mono and multichannel input (channels == 1 or > 2) also tries long / whole-file segment plans. Encoder-only; the format is unchanged. `UPA_NO_LONGSEG=1` disables it. Stereo and `fast`/`default` are unchanged.
+
+### Benchmarks
+- See `bench/100_track_full_benchmark_v2.3.1.md` (full 100-track set). Overall weighted % (gap to floor, pp): v2.3.1 fast 54.482 (+0.622), default 54.454 (+0.594), max 54.008 (+0.148); v1.3.1 max 55.522 (+1.662); v1.2.1 max 55.877 (+2.017); WavPack -hhx6 55.632 (+1.772); FLAC -8 56.577 (+2.423, 99 tracks). Floor 53.860. 300/300 v2.3.1 encodes bit-exact (verify + PCM MD5).

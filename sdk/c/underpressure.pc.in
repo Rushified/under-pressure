@@ -1,5 +1,5 @@
 # pkg-config for the Under Pressure SDK (libunderpressure_sdk: v0.1 ABI + streaming SDK API).
-# CMake generates this on install (configure_file); by hand, substitute the prefix and VERSION (1.2.1) placeholders below with sed.
+# CMake generates this on install (configure_file); by hand, substitute the prefix and VERSION (2.3.1) placeholders below with sed.
 prefix=@prefix@
 exec_prefix=${prefix}
 libdir=${exec_prefix}/lib

@@ -1,4 +1,4 @@
-# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x03 (libunderpressure 1.2.1)
+# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x04 (libunderpressure 2.3.1; reads 0x01-0x04)
 
 This document describes the container and frame formats exactly as implemented in `src/` (the reference
 implementation is normative where this text is silent). All multi-byte integers are **little-endian**. `uv` = unsigned
@@ -25,7 +25,7 @@ Inside a segment each **branch** (tree node) is a separate byte range, so a deco
 | header_len | u32 | total header bytes (offset of the index) |
 | sample_rate | u32 | 1 .. 16,000,000 |
 | format | u8 | 1 = int24, 2 = float32, **3 = int16 (v1.2)** |
-| profile | u8 | 0x01 (v1.0), 0x02 (v1.1), **0x03 (v1.2: written by 1.2.1)** |
+| profile | u8 | 0x01 (v1.0), 0x02 (v1.1), 0x03 (v1.2), **0x04 (v2.3.1: written by 2.3.1)** |
 | channels | u16 | 1 .. 4096 |
 | frame_size | u32 | samples per frame, 1 .. 2^20 |
 | frames_per_seg | u32 | 1 .. 2^16 |
@@ -105,7 +105,7 @@ warm-up uses the available history) → root add `x[i] += (cc · root_sel[i]) >>
 
 ### 5.3 Mode 8 (stateful chain frame)
 `[8][flags][sel][cc?][order shift width coefs]?[r | k<<4][mean uv]?[table]?[uv rans_len][rans][raw bits]`.
-flags: b0 reuse previous coefficients, b1 reuse previous rANS table, b2 continue the adaptive-scale accumulator, b3 must be 0,
+flags: b0 reuse previous coefficients, b1 reuse previous rANS table, b2 continue the adaptive-scale accumulator, b3 JX cross FIR (profile 0x04 only, §8.2; must be 0 in 0x01–0x03),
 b4–7 LMS preset (0 = none; 1–8 = `PRESETS7`, state carried across frames). The LPC history (last 32 samples, and the root
 history for sel > 0) is carried across frames of the chain. Any non-mode-8 frame resets the carried coefficient/table/adapt/LMS state.
 
@@ -138,3 +138,54 @@ segment, order-2 predicted and rANS coded. A full decode rebuilds the JSON byte-
 ## 7. Conformance
 `conformance/vectors/` holds golden files (native 16-bit stereo, 16-in-24 stereo, 16-bit mono root, 24/48 stereo, 5.1 24/48,
 8 ch 24/96, 4 ch float/48) with SHA-256 of the raw decoded PCM in `conformance/SHA256SUMS`; `bash conformance/verify.sh` checks them.
+
+## 8. Profile 0x04 (v2.3.1)
+Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame tools (1.2.1 decoders reject 0x04 files at the header):
+* **Stereo-root wasted-LSB pre-shift.** The int stereo root mode byte is `smode | (k << 3)` (bits 0-1 = the 5.1 stereo mode, bit 2 must be 0, k <= 23). The substreams code the stereo transform of `(L >> k, R >> k)`; after combining, the decoder outputs `L << k, R << k`. The encoder uses k = trailing zero bits common to L and R over the (root, segment) chain. This removes the redundant parity bit of M = (L + R) >> 1 that 0x03 carried for 16-bit sources (about 1 bit per stereo sample).
+* **Float stereo-root chains.** Float stereo root substreams may be mode-9 chains (5.6), one context per substream, reset per segment.
+* Encoder (not normative): `--level fast|default|max` picks frame geometry, LMS presets and the root from the input material (16-bit / 24-bit / 32-bit float, channel count, spatial JSON bed); `max` encodes several plans and keeps the smallest file.
+
+### 8.1 Round 2 additions (still profile 0x04)
+* **Stereo-root inter-channel prediction.** Root mode byte bit 2 set: substream B is decoded with substream A as its root
+  predictor input (`root = [A, A]`, the normal per-frame selector + Q14 gain of 5.2/5.3; inside a mode-10 wrapper A is shifted too).
+  B therefore depends on A of the same frame; the encoder keeps it only when it codes smaller.
+* **root_mode 3 = int24 downmix root of a float32 file.** The Level 1 downmix is carried as an int stereo chain (24-bit grid,
+  1.0 -> 2^23, attenuated only if the mix would clip; `--root-bits 16` puts it on a 16-bit grid). Decoders output the root as
+  f32 = v / 2^23. root_pred may be 1: Level 2 float chains then use the root as predictor input in their integer-part domain,
+  `r * 2^(127 - emax)` (left shift, capped at 40) or `r >> (emax - 127)`, per (branch, segment) emax.
+* Encoder: the stereo mode is probe-coded (v1.3.1 search, run on the pre-shifted signal); max fully codes probe + estimate modes and
+  every frame geometry {170.7, 85.3, 20} ms, with the plans running concurrently.
+
+### 8.2 Round 3 additions (still profile 0x04)
+* **LMS presets 9–15.** `lms::PRESETS7` gains seven deeper/finer cascades (indices 9–15, e.g. 2048/1024-tap Q15–Q16 first stages); mode-8 b4–7 may now be 1–15. Files of profile 0x01–0x03 only use 1–8.
+* **JX joint cross-channel predictor (mode-8 b3).** Only in a frame that has a root (an L2 channel, or root substream B with xpred). When b3 is set, b0 must be 0 and sel must be 0. After the own coefficients come `xsel u8` (1 = root L/A, 2 = root R, 3 = both, §8.3), `K u8` (1–32) and `pack_coefs(K)` cross coefficients d. Using the frame's shift `sh`, the signal is restored as
+  `x[i] = res[i] + ((Σ_{j<p} c[j]·x[i−1−j] + Σ_{j<K} d[j]·a[i−j]) >> sh)`, where `a` is the selected root channel (its current sample is included). Lags reaching before the frame use the carried 32-sample histories (own LPC history and the root tail). A lag before the start of the chain is skipped. The sum wraps as i64, and the LMS cascade is undone first, as for normal frames. The coefficients become the "previous coefficients" for b0.
+* Encoder (not normative): per frame, the encoder solves own lags 1..p (p = clamp(LPC order, 8, 32)) jointly with K = 16 root lags by least squares, quantizes them at Q(sh) with max |coef| ≤ 2^14, and keeps them when the estimated cost plus side info beats the selector/gain path. When JX is on, all four stereo pairings are coded with the xpred variant. `UPA_JX_TAPS=0` disables JX, and `UPA_JX_TAPS=n` sets K.
+
+### 8.3 Round 4 additions (still profile 0x04)
+* **JX with both root channels (xsel = 3).** `xsel` may now be 3. Then K applies to each root channel, and two `pack_coefs(K)` arrays follow: d_L first, then d_R. The prediction sum adds both cross terms, `Σ_{j<K} dL[j]·L[i−j] + Σ_{j<K} dR[j]·R[i−j]`, before the `>> sh`. Everything else is as in §8.2. The encoder tries xsel 3 with K/2 taps per channel on L2 channels that have two distinct root channels (surround and spatial files, e.g. the #100 beds).
+* Encoder (not normative): JX is turned off for mono input and, except at `max`, for 24-bit int input, where it showed no gain. The stereo pairing search under JX uses a mask: `fast` and `default` code the probed mode plus modes 2 (R, then S|R) and 3 (M, then S|M); `max` codes all four. `UPA_JX_PAIRS=<bitmask>` overrides the mask. The JX dot products use AVX2 / NEON / WASM SIMD128 kernels whenever every value fits in i32. Each lane sums i32×i32 products as wrapping i64, so the result is bit-identical to the scalar path. `UPA_NO_AVX2` / `UPA_NO_NEON` force the scalar path.
+
+### 8.4 Round 5 additions (still profile 0x04)
+* **Magnitude-adaptive LMS stages (mu < 0).** A `PRESETS7` stage with negative mu uses m = −mu. The adapt value stored for each new history sample x is sgn(x)·m·s, where s = 4 if |x| > 3·avg, 2 if |x| > ⌊4·avg/3⌋, 1 if x ≠ 0, and 0 otherwise. avg is a per-stage i64 that starts at 0 and is updated as avg += trunc((|x| − avg)/16). The weight update for the sample is applied first (w += sgn(e)·a, wrapping i16, as before). Then the adapt values of the history samples 1, 2 and 8 positions older than x are halved with an arithmetic shift. avg and the adapt values are carried across mode-8 frames together with the weights and history. Stages with mu ≥ 0 are unchanged.
+* **Presets 12, 14 and 15 are redefined** (profile 0x04 was unreleased): 12 = (512,14,−8),(32,10,−8),(16,10,−8); 14 = (1024,15,−8),(256,13,−8),(32,10,−8),(16,11,−8); 15 = (2048,16,−8),(512,14,−8),(32,10,−8),(16,11,−8).
+* Encoder (not normative): `max` searches presets 1–15. (Round 6: the long magnitude-adaptive presets are `max`-only; `fast`/`default` use presets 1–8 as in round 4, for decode speed.)
+* Encoder (not normative): `max` also tries a 4 s chain plan (170.7 ms frames × 24 per segment) for int and stereo material.
+
+### 8.5 Round 6 additions (still profile 0x04)
+* **Frame mode 12: sparse values.** Layout: `[12][flags u8: b0 = new table, other bits 0][if b0: uv count (1–4096), uv zz(v0), then count−1 × uv (v_i − v_{i−1} − 1)][range-coder bytes]`. The table is the sorted list of distinct sample values. Each sample is an index into the table, coded with an adaptive binary range coder in the LZMA style: 32-bit range, 11-bit probabilities starting at 1024, adaptation shift 3, a 5-byte flush per frame, and the decoder primes itself with 5 bytes, reading 0 past the end. For each sample:
+  1. A bit "index == previous index" is coded, with context = the last two such bits.
+  2. If that bit is 0, the index is coded MSB-first as a binary tree of B = max(1, ceil(log2(count))) bits, with tree context = previous index >> max(0, B − 8).
+  
+  The probabilities, previous index and flag history carry across the mode-12 frames of one chain. The first frame (b0 = 1) resets them, and the previous index starts at 0. The decoded samples also feed the chain's LPC history.
+* Encoder (not normative): a chain is coded in mode 12 when it has ≤ 4096 distinct values, at least 4 samples per value, and the result is smaller than the normal chain. `UPA_NO_SPARSE=1` disables it.
+* Encoder (not normative): the JX least-squares fit uses every 2nd sample at `fast`/`default` and every sample at `max`. `UPA_JX_STRIDE` overrides this.
+* **Preset 13 is redefined** (round 6): (256,13,−8),(32,10,−8),(16,11,−8), a medium magnitude-adaptive cascade. 16-bit `fast`/`default` add it; the 512–2048-tap presets 12, 14 and 15 stay `max`-only.
+
+### 8.6 Round 9 additions (still profile 0x04)
+* Encoder (not normative): at `max`, **mono and multichannel** input (channels == 1 or channels > 2) additionally tries long / whole-file segment plans:
+  (170.7 ms frames × 60 per segment), (170.7 ms × 4000), (20 ms × 500), (20 ms × 30000) and (85.3 ms × 700), each with the full LMS preset search. The smallest plan wins,
+  so `max` never trails its previous result. Stereo input and the `fast`/`default` presets are unchanged. `UPA_NO_LONGSEG=1` disables the extra plans.
+  This is an encoder-only change: **the format is unchanged** (only `frames_per_seg` in the header may be larger, which existing decoders already read).
+  Measured on the fast subset at `max`: mono #79 −0.028, #82 −0.722 points; 5.1 #94 −0.092 points.
+  Decode note: longer segments mean fewer independently decodable segments, so multithreaded decode can be slower (e.g. a whole-file segment).

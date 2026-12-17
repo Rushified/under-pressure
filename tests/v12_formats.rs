@@ -28,7 +28,7 @@ fn native_16bit_roundtrip_preserves_format() {
         let ch: Vec<Vec<i64>> = music(nch, 70000, 9000.0, 3 + nch as u64).into_iter().map(|v| v.into_iter().map(|x| x.clamp(-32768, 32767)).collect()).collect();
         let w = tmp(&format!("n16_{}.wav", nch)); let pcm = write_wav(&w, nch, 44100, 16, &ch);
         let p = tmp(&format!("n16_{}_{}.upa", nch, lvl.name())); encode_file(&w, &p, &EncodeOptions::with_level(lvl)).unwrap();
-        let u = UpaFile::open(&p).unwrap(); assert_eq!(u.hdr.format, FMT_INT16); assert_eq!(u.hdr.source_bits(), 16); assert_eq!(u.hdr.profile, PROFILE_V12);
+        let u = UpaFile::open(&p).unwrap(); assert_eq!(u.hdr.format, FMT_INT16); assert_eq!(u.hdr.source_bits(), 16); assert_eq!(u.hdr.profile, PROFILE_V2);
         let o = tmp(&format!("n16_{}_{}.dec.wav", nch, lvl.name())); decode_to_file(&p, &o, &(0..nch as u16).map(Sel::Ch).collect::<Vec<_>>(), false, 4).unwrap();
         assert_eq!(wav_data(&o), pcm, "16-bit WAV bytes round-trip ({} ch, {})", nch, lvl.name());
         let full = decode_all(&p, &(0..nch as u16).map(Sel::Ch).collect::<Vec<_>>());
@@ -42,9 +42,10 @@ fn padded_16_in_24_shrinks_and_is_exact() {
     let w = tmp("p24.wav"); write_wav(&w, 2, 48000, 24, &ch24);
     let p = tmp("p24.upa"); let st = encode_file(&w, &p, &EncodeOptions::default()).unwrap();
     assert_eq!(decode_all(&p, &[Sel::Ch(0), Sel::Ch(1)]), ch24);
-    frame::WASTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    // v2.3.1: the stereo root also has its own pre-shift (profile 0x04), so both shifts are disabled for the reference
+    frame::WASTED.store(false, std::sync::atomic::Ordering::Relaxed); frame::ROOT_SHIFT.store(false, std::sync::atomic::Ordering::Relaxed);
     let p2 = tmp("p24_noshift.upa"); let st2 = encode_file(&w, &p2, &EncodeOptions::default()).unwrap();
-    frame::WASTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    frame::WASTED.store(true, std::sync::atomic::Ordering::Relaxed); frame::ROOT_SHIFT.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(decode_all(&p2, &[Sel::Ch(0), Sel::Ch(1)]), ch24);
     assert!((st.bytes as f64) < st2.bytes as f64 * 0.8, "wasted-LSB shift must shrink padded audio: {} vs {}", st.bytes, st2.bytes);
     // a 5.1 padded file exercises the shift together with root prediction from the downmix root
