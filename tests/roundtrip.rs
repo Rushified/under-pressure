@@ -74,3 +74,28 @@ fn spatial_leaves_roundtrip_exact_json() {
     let mut u2 = UpaFile::open(&p).unwrap(); let st2 = u2.decode(&[Sel::Ch(0)], 2, false, &mut |_, _| Ok(())).unwrap();
     assert!(st2.bytes_read < st.bytes_read, "non-spatial decode skips Level 3 leaves");
 }
+
+#[test]
+fn v24_root_solved_channels_float_and_int() {
+    // float: 6 ch with a correlated mix, forced downmix root -> profile 0x05 solve table, full + selective decode bit-exact
+    let (nch, n) = (6usize, 48000 * 2 + 321); let mut r = Rng(4242);
+    let data: Vec<Vec<u32>> = (0..nch).map(|c| (0..n).map(|t| {
+        let x = ((t as f32) * 0.003 * (c + 1) as f32).sin() * 0.3 + ((r.next() % 2000) as f32 - 1000.0) * 2e-6;
+        if c == 4 && t == 777 { f32::NAN.to_bits() } else { x.to_bits() } }).collect()).collect();
+    let w = tmp("solve_f32.wav"); write_wav(&w, nch as u16, 48000, true, &data);
+    let p = tmp("solve_f32.upa"); let mut o = EncodeOptions::default(); o.root = RootMode::Downmix; encode_file(&w, &p, &o).unwrap();
+    let h = UpaFile::open(&p).unwrap().hdr; assert_eq!(h.profile, PROFILE_V24); assert!(!h.solve.is_empty());
+    let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+    let (dec, _) = decode_all(&p, &all); assert_eq!(dec, data, "solved float channels bit-exact");
+    for s in &h.solve { let (one, _) = decode_all(&p, &[Sel::Ch(s.channel)]); assert_eq!(one[0], data[s.channel as usize], "selective solved channel"); }
+    // UPA_NO_SOLVE-equivalent check: the file must be smaller than with solving disabled is not asserted (synthetic data)
+    // int24
+    let di = int_signal(nch, 48000 + 99); let wi = tmp("solve_i24.wav"); write_wav(&wi, nch as u16, 48000, false, &di);
+    let pi = tmp("solve_i24.upa"); encode_file(&wi, &pi, &o).unwrap();
+    let hi = UpaFile::open(&pi).unwrap().hdr; assert_eq!(hi.profile, PROFILE_V24);
+    let (deci, _) = decode_all(&pi, &all); assert_eq!(deci, di, "solved int channels bit-exact");
+    // a corrupted solve table must be rejected, never panic
+    let mut b = std::fs::read(&pi).unwrap(); let hl = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+    for k in [hl - 1, hl - 5, hl - 4 * nch - 2] { let mut bad = b.clone(); bad[k] ^= 0xff; let _ = UpaFile::from_bytes(bad).map(|mut u| { let _ = u.decode(&all, 2, false, &mut |_, _| Ok(())); }); }
+    b.truncate(hl - 3); assert!(UpaFile::from_bytes(b).is_err());
+}

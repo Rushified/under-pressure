@@ -1,4 +1,4 @@
-# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x04 (libunderpressure 2.3.1; reads 0x01-0x04)
+# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x05 (libunderpressure 2.4-dev; reads 0x01-0x05)
 
 This document describes the container and frame formats exactly as implemented in `src/` (the reference
 implementation is normative where this text is silent). All multi-byte integers are **little-endian**. `uv` = unsigned
@@ -25,7 +25,7 @@ Inside a segment each **branch** (tree node) is a separate byte range, so a deco
 | header_len | u32 | total header bytes (offset of the index) |
 | sample_rate | u32 | 1 .. 16,000,000 |
 | format | u8 | 1 = int24, 2 = float32, **3 = int16 (v1.2)** |
-| profile | u8 | 0x01 (v1.0), 0x02 (v1.1), 0x03 (v1.2), **0x04 (v2.3.1: written by 2.3.1)** |
+| profile | u8 | 0x01 (v1.0), 0x02 (v1.1), 0x03 (v1.2), **0x04 (v2.3.1: written by 2.3.1)**, **0x05 (v2.4: section 9)** |
 | channels | u16 | 1 .. 4096 |
 | frame_size | u32 | samples per frame, 1 .. 2^20 |
 | frames_per_seg | u32 | 1 .. 2^16 |
@@ -38,6 +38,7 @@ Inside a segment each **branch** (tree node) is a separate byte range, so a deco
 | branches | n × {kind u8, level u8, channel u16, parent u16, name: u8 len + UTF-8} | kind 0 = root (L1), 1 = channel (L2), 2 = spatial leaf (L3) |
 | n_presets | u16 | then n × {name, u16 count, count × u16 channel (0xFFFF = root)} |
 | spatial_off, spatial_len | u64, u64 | static spatial blob (0, 0 if none) |
+| solve table | profile >= 0x05 only | section 9.1 |
 
 Decoders must reject: unknown version/profile/format; format 3 or root_mode 2 with profile < 3; root_mode > 2;
 root_mode 2 with channels ≠ 1; any limit above.
@@ -189,3 +190,32 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
   This is an encoder-only change: **the format is unchanged** (only `frames_per_seg` in the header may be larger, which existing decoders already read).
   Measured on the fast subset at `max`: mono #79 −0.028, #82 −0.722 points; 5.1 #94 −0.092 points.
   Decode note: longer segments mean fewer independently decodable segments, so multithreaded decode can be slower (e.g. a whole-file segment).
+
+
+## 9. Profile 0x05 (v2.4, branch v2.4-dev; not released)
+Everything in 0x01-0x04 is unchanged and still decodes. A 2.4 encoder writes 0x05 only when a file uses a 0x05 tool; otherwise it writes 0x04.
+2.3.1 decoders reject 0x05 files at the header ("unsupported codec profile").
+
+### 9.1 Root-solved Level 2 channels
+A downmix root (root_mode 0 or 3) is a known linear mix of the channels, so it carries about two channels of information that the
+Level 2 branches would otherwise code again. In 0x05 up to two Level 2 channels are **solved** from it.
+* **Header**: after spatial_off / spatial_len, `n_solve u16` (0..2), then per entry `channel u16, side u8` (0 = root L, 1 = root R) and
+  `channels x gq i32` (Q24 gains). Decoders must reject: side > 1, channel >= channels, gq[channel] = 0, a channel that is not a Level 2
+  channel branch, a root_mode other than 0/3, root_pred = 0, two entries with the same channel or side, and (two entries) gq0[channel1] != 0
+  (the first entry must not depend on the second).
+* **Solved signal** for entry (c, side, gq) over a segment, with D = the decoded root substream of that side and x_k the decoded samples of
+  every other channel (k != c, gq[k] != 0; the first entry's solved channel counts as decoded for the second entry):
+  `a = D * 2^-E - sum_k (gq[k] * 2^-24) * x_k`, `s = round(a / (gq[c] * 2^-24) * 2^F)`, evaluated in IEEE-754 binary64 with one rounding per
+  operation, k ascending, no fused multiply-add (E = 23, F = 16 for float32 files; E = 0, F = 0 for integer files; float x_k that are NaN/Inf count as 0;
+  round = half away from zero; a non-finite s is 0; s is clamped to +-4e18). Products are exact in binary64 (|gq| < 2^31, |x| < 2^25)
+  and the operation order is fixed, so every conforming platform computes the same s.
+* **Use**: the solved channel's frames are decoded exactly as an L2 channel whose root predictor input is `[s, s]` (both root slots, 5.2/5.3/8.2-8.3).
+  Float32 files map s into the chain's integer-part domain as `s * 2^(127 - emax - F)` (left shift capped at 40, right shift capped at 63),
+  i.e. the 8.1 root mapping on a 2^-(23+F) grid.
+* **Decode order**: per segment, every non-solved channel first, then the solved entries in table order. Decoding a solved channel needs the
+  root and every Level 2 channel (selection decode expands accordingly).
+* Encoder (not normative): used when the root is a static-gain downmix (no dynamic object pans) and the chains are stateful. gq[k] = round(g_k * master * 2)
+  for float files (D ~ sum g_k * master * x_k on the int24 grid), round(g_k * master * 2^24) for integer files. The pair is chosen to maximise
+  sum ln(rms_c * g_c) under the ordering rule. `UPA_NO_SOLVE=1` disables it.
+  Measured (#100 7.2.4 f32 192 kHz, 30 s excerpt): default 48.974 -> 44.805 %, max 48.696 -> 44.570 %; full length default 52.286 -> 47.962 %
+  (WavPack -hhx6 50.725 %). A joint two-side solve of the first entry measured only -0.07 points more and was not adopted.
