@@ -223,3 +223,11 @@ Level 2 branches would otherwise code again. In 0x05 up to two Level 2 channels 
   sum ln(rms_c * g_c) under the ordering rule. `UPA_NO_SOLVE=1` disables it.
   Measured (#100 7.2.4 f32 192 kHz, 30 s excerpt): default 48.974 -> 44.805 %, max 48.696 -> 44.570 %; full length default 52.286 -> 47.962 %
   (WavPack -hhx6 50.725 %). A joint two-side solve of the first entry measured only -0.07 points more and was not adopted.
+
+### 9.2 Encoder memory budget (not normative)
+At `max` the encoder runs several plans and keeps the smallest. Since 2.4 each plan has an estimated working set (input batch + per-thread chain
+buffers + output) and starts only when it fits next to the running ones within UPA_MEM_MB (default 80% of MemAvailable); the smallest plan always
+runs. Plans keep the 2.3.1 thread split, so with enough memory the schedule and speed are unchanged. The bitstream is unaffected, and so are
+the bytes, unless a plan alone exceeds the budget and is skipped.
+Measured: #100 full length (13 ch f32 192 kHz, 90 s) at 4 threads: 429,372,383 bytes, 852 s, 11.0 GB peak, all plans concurrent
+(2.3.1-style schedule: 927 s). t093 with UPA_MEM_MB=4000: 167,554,422 bytes (identical), peak RSS 7.78 GB -> 3.80 GB, 1315 s.

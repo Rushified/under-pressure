@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.4.0-dev] - unreleased (branch v2.4-dev)
+
+Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
+
+### Format (profile 0x05)
+- Root-solved Level 2 channels (SPEC 9.1): with a static downmix root, up to two channels are predicted from the root minus the other channels.
+  Full-length #100 (7.2.4 float 192 kHz): default 52.286 -> 47.962 %, max -> 47.785 % (WavPack -hhx6 50.725 %).
+
+### Fixes
+- Spatial metadata: object series values past the end of the audio (e.g. a final keyframe at t = end) were silently dropped; the last
+  segment's leaf now carries them (SPEC 6). Files that round-tripped before decode identically.
+- `upa decode` without arguments prints usage instead of panicking.
+
+### Encoder
+- max plans run under a memory budget (UPA_MEM_MB; default 80% of MemAvailable). A plan starts only when its estimated working set fits
+  next to the running ones; bytes are unchanged. Plans keep the v2.3.1 thread split, so a machine with enough RAM runs the same schedule.
+
+### CLI
+- `--channels` accepts group / preset names (e.g. `--channels strings,root`).
+
 ## [2.3.1] - unreleased
 
 Profile 0x04 (unreleased until now). The decoder still reads profiles 0x01-0x03.

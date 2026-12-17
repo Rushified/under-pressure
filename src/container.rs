@@ -270,7 +270,7 @@ fn fold(hs: &[u64]) -> u32 { let mut s = H0; for &h in hs { s = (s ^ h).wrapping
 pub fn mem_budget_bytes() -> u64 {
     if let Some(m) = std::env::var("UPA_MEM_MB").ok().and_then(|v| v.parse::<u64>().ok()) { return m.max(64) << 20; }
     #[cfg(target_os = "linux")] { if let Ok(s) = std::fs::read_to_string("/proc/meminfo") { for l in s.lines() { if let Some(r) = l.strip_prefix("MemAvailable:") {
-        if let Some(kb) = r.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()) { return (kb << 10) / 2; } } } } }
+        if let Some(kb) = r.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()) { return (kb << 10) / 10 * 8; } } } } }
     4 << 30
 }
 /// v2.4 P2: rough working set of one encode_file_raw plan (input segment batch as i64/u32 + per-thread chain buffers + output).
@@ -319,10 +319,10 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     // use par_map over (segment, branch) chains and the root stereo search uses the per-plan budget for its candidate chains.
     let np = plans.len(); let th = o.threads.max(1); let per = ((th + np - 1) / np).max(1);
     let tmps: Vec<String> = (0..np).map(|i| format!("{}.plan{}.tmp", outp, i)).collect();
-    // v2.4 P2: plans run under a memory budget (UPA_MEM_MB, default half of MemAvailable): a plan starts only when its estimated
+    // v2.4 P2: plans run under a memory budget (UPA_MEM_MB, default 80% of MemAvailable): a plan starts only when its estimated
     // working set fits next to the running ones (or nothing else runs). Plans that alone exceed the budget are skipped unless
     // they are the smallest one. Same plans, same bytes; only the schedule (and peak RSS) changes.
-    let budget = mem_budget_bytes(); let est: Vec<u64> = plans.iter().map(|p| plan_mem_est(p, &info, nch, th)).collect();
+    let budget = mem_budget_bytes(); let est: Vec<u64> = plans.iter().map(|p| plan_mem_est(p, &info, nch, per)).collect();
     let min_est = est.iter().copied().min().unwrap_or(0);
     let run: Vec<bool> = est.iter().map(|&m| m <= budget || m == min_est).collect();
     if std::env::var_os("UPA_MEM_DEBUG").is_some() { eprintln!("mem budget {} MB, plan est MB {:?}", budget >> 20, est.iter().map(|m| m >> 20).collect::<Vec<_>>()); }
