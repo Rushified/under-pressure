@@ -29,6 +29,9 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   UPA_NO_REGLMS=1 switch the new kernels off.
 - LPC restore with the order as a compile-time constant (orders 1-32, fully unrolled): 1-thread decode full #100 default 13.3 -> 12.5 s,
   leadme128_60s (128 ch int) 33.1 -> 30.5 s; bit-identical. UPA_NO_RESTFIX=1 uses the generic loop.
+- Fused rANS + adapt raw-bit decode in one loop (the two dependency chains overlap), per-thread cached rANS slot table, branchless
+  renormalisation: 1-thread decode full #100 default 12.4 -> 11.6 s (WavPack -hhx6 11.24 s), leadme128_60s 30.8 -> 28.9 s; bit-identical.
+  UPA_NO_FUSE=1 uses the separate loops.
 
 ### CLI
 - `--channels` accepts group / preset names (e.g. `--channels strings,root`).

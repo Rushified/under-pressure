@@ -201,6 +201,37 @@ pub fn rans_decode(d: &[u8], pos: &mut usize, n: usize, f: &[u32], out: &mut Vec
         while x < RANS_L { let b = *r.get(p).ok_or_else(|| UpaError("rans overrun".into()))?; x = (x << 8) | b as u32; p += 1; } out.push(e as u8); }
     Ok(())
 }
+/// v2.4 P3 step 5: fused rANS symbol decode + adapt raw-bit restore (same streams, same values as rans_decode followed by
+/// adapt_restore_raw). The rANS state chain and the bit-reader/adapt chain are independent, so one loop lets the CPU overlap them.
+/// The packed slot table is cached per thread and reused when the frequency table repeats; renormalisation is branchless while 4
+/// bytes remain (at most 2 bytes are needed per symbol: x >= 2^23 before decode gives x >= 2^11 after).
+pub fn rans_adapt_decode(d: &[u8], pos: &mut usize, n: usize, f: &[u32], r: u32, k: u32, a0: u64, out: &mut Vec<u64>) -> Result<u64> {
+    if f.len() != NSYM { return err("bad freq table"); }
+    let len = get_uv(d, pos)? as usize; if *pos + len > d.len() || len < 4 { return err("rans eof"); }
+    let rs = &d[*pos..*pos + len]; let raw = &d[*pos + len..];
+    thread_local! { static PK: std::cell::RefCell<(Vec<u32>, Vec<u32>)> = std::cell::RefCell::new((vec![], vec![0u32; SCALE as usize])); }
+    PK.with(|cell| -> Result<u64> {
+        let mut g = cell.borrow_mut(); let (fc, pk) = &mut *g;
+        if fc.as_slice() != f {
+            let mut acc = 0u32; for s in 0..NSYM { if acc + f[s] > SCALE { fc.clear(); return err("bad freq table"); }
+                for (j, e) in pk[acc as usize..(acc + f[s]) as usize].iter_mut().enumerate() { *e = s as u32 | ((f[s].wrapping_sub(1)) << 8) | ((j as u32) << 20); } acc += f[s]; }
+            if acc != SCALE { fc.clear(); return err("bad freq table"); }
+            fc.clear(); fc.extend_from_slice(f);
+        }
+        let mut x = u32::from_le_bytes([rs[0], rs[1], rs[2], rs[3]]); let mut p = 4usize;
+        let mut br = BitReader::new(raw); let mut a = a0; out.reserve(n);
+        for _ in 0..n {
+            let e = pk[(x & (SCALE - 1)) as usize]; x = (((e >> 8) & 0xfff) + 1) * (x >> SCALE_BITS) + (e >> 20);
+            if p + 4 <= rs.len() { let kb = (x < RANS_L) as u32 + (x < (RANS_L >> 8)) as u32;
+                let w = u32::from_be_bytes([rs[p], rs[p + 1], rs[p + 2], rs[p + 3]]) as u64;
+                x = (((x as u64) << (8 * kb)) | (w >> (32 - 8 * kb))) as u32; p += kb as usize;
+            } else { while x < RANS_L { let b = *rs.get(p).ok_or_else(|| UpaError("rans overrun".into()))?; x = (x << 8) | b as u32; p += 1; } }
+            let sy = (e & 0xff) as usize; let nb = nbits_of(sy); let s = ashift(a, k);
+            if s > 40 { return err("adapt scale"); } let t = br.get(nb + s)?; let v = join(sy, t & ((1u64 << nb) - 1)); let u = (v << s) | (t >> nb); out.push(u); a = aupd(a, u, r);
+        }
+        Ok(a)
+    })
+}
 #[inline] fn aupd(a: u64, u: u64, rate: u32) -> u64 { a.wrapping_add((((u.min(1 << 40) << 4) as i64).wrapping_sub(a as i64) >> rate) as u64) }
 pub fn adapt_cost_raw(us: &[u64], rate: u32, k: u32, a0: u64) -> f64 {
     let n = us.len() as f64; let mut cnt = [0u64; NSYM]; let mut rawb = 0u64; let mut a = a0;

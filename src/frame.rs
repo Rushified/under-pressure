@@ -577,6 +577,8 @@ pub fn encode_chain_p(x: &[i64], root: Option<[&[i64]; 2]>, fs: usize, window: &
     }
     out
 }
+/// UPA_NO_FUSE=1: separate rANS and adapt loops (pre-P3-step-5 path, same output).
+fn fuse_off() -> bool { static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *F.get_or_init(|| std::env::var_os("UPA_NO_FUSE").is_some()) }
 fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Result<Vec<i64>> {
     let mut pos = 1; let fl = byte(d, &mut pos)?; let preset = fl >> 4;
     if preset as usize > crate::lms::PRESETS7.len() { return err("bad stateful flags"); } // b3 = JX cross FIR (0x04)
@@ -591,8 +593,9 @@ fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Re
     let p = byte(d, &mut pos)? as u32; let (r, k) = (p & 15, p >> 4); if r == 0 || r > 12 { return err("bad adapt param"); }
     let a0 = if fl & 4 != 0 { ctx.adapt.ok_or_else(|| UpaError("no adapt state".into()))? } else { let m = get_uv(d, &mut pos)?; if m >= 1 << 40 { return err("bad adapt mean"); } m << 4 };
     let f = if fl & 2 != 0 { ctx.table.clone().ok_or_else(|| UpaError("no table to reuse".into()))? } else { read_table(d, &mut pos)? };
-    let mut syms = Vec::with_capacity(n); rans_decode(d, &mut pos, n, &f, &mut syms)?;
-    let mut br = BitReader::new(&d[pos..]); let mut us = Vec::with_capacity(n); let afin = adapt_restore_raw(&syms, r, k, a0, &mut br, &mut us)?;
+    let mut us = Vec::with_capacity(n);
+    let afin = if fuse_off() { let mut syms = Vec::with_capacity(n); rans_decode(d, &mut pos, n, &f, &mut syms)?;
+        let mut br = BitReader::new(&d[pos..]); adapt_restore_raw(&syms, r, k, a0, &mut br, &mut us)? } else { rans_adapt_decode(d, &mut pos, n, &f, r, k, a0, &mut us)? };
     ctx.table = Some(f); ctx.adapt = Some(afin); ctx.coefs = Some((co.clone(), sh));
     let mut t: Vec<i64> = us.into_iter().map(unzz).collect();
     if preset > 0 {
