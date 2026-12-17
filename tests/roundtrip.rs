@@ -76,6 +76,19 @@ fn spatial_leaves_roundtrip_exact_json() {
 }
 
 #[test]
+fn v24_spatial_series_longer_than_audio_is_kept() {
+    // 3 s of audio at 100 Hz metadata covers 300 frames; 305 values (e.g. a trailing frame at t = end) must round-trip too (lost before 2.4).
+    let mut j = String::from("{\"metadata_frame_rate_hz\":100,\"objects\":[{\"channel\":1,\"azimuth\":[");
+    for t in 0..305 { if t > 0 { j.push(','); } j.push_str(&spatial::fmt_num(-4500 + t as i64 * 11, 2, 1)); }
+    j.push_str("]}]}");
+    let jp = tmp("sp_long.json"); std::fs::write(&jp, &j).unwrap();
+    let data = int_signal(4, 48000 * 3); let w = tmp("sp_long.wav"); write_wav(&w, 4, 48000, false, &data);
+    let p = tmp("sp_long.upa"); let mut o = EncodeOptions::default(); o.spatial_json = Some(jp); encode_file(&w, &p, &o).unwrap();
+    let mut u = UpaFile::open(&p).unwrap(); let st = u.decode(&[Sel::Root], 2, true, &mut |_, _| Ok(())).unwrap();
+    assert_eq!(st.spatial_json.unwrap(), j);
+}
+
+#[test]
 fn v24_root_solved_channels_float_and_int() {
     // float: 6 ch with a correlated mix, forced downmix root -> profile 0x05 solve table, full + selective decode bit-exact
     let (nch, n) = (6usize, 48000 * 2 + 321); let mut r = Rng(4242);

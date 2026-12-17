@@ -85,11 +85,13 @@ pub fn parse_static(b: &[u8]) -> Result<SpatialStatic> {
     }
     Ok(SpatialStatic { template, md_rate, series, exact_text })
 }
-pub fn leaf_range(seg: u64, seg_samples: u64, sr: u32, md_rate: u64, len: usize) -> (usize, usize) {
+/// v2.4: the last segment's leaf also carries any trailing values past the audio end (before 2.4 they were silently dropped;
+/// files that round-tripped before are unaffected because their last range already ended at len).
+pub fn leaf_range(seg: u64, seg_samples: u64, sr: u32, md_rate: u64, len: usize, nseg: u64) -> (usize, usize) {
     let sr = sr.max(1) as u128; // fuzz fix: a corrupt header with sample_rate 0 must not divide by zero
     let a = (seg as u128 * seg_samples as u128 * md_rate as u128 / sr).min(len as u128) as usize;
-    let b = ((seg + 1) as u128 * seg_samples as u128 * md_rate as u128 / sr).min(len as u128) as usize;
-    (a, b)
+    let b = if seg + 1 >= nseg { len } else { ((seg + 1) as u128 * seg_samples as u128 * md_rate as u128 / sr).min(len as u128) as usize };
+    (a.min(b), b)
 }
 pub fn encode_leaf(vals: &[&[i64]]) -> Vec<u8> {
     let mut us = Vec::new();

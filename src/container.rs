@@ -266,6 +266,21 @@ fn h_i(mut h: u64, x: &[i64]) -> u64 { for &v in x { h = (h ^ (v as u64)).wrappi
 fn h_f(mut h: u64, x: &[u32]) -> u64 { for &v in x { h = (h ^ v as u64).wrapping_mul(HP); } h }
 fn fold(hs: &[u64]) -> u32 { let mut s = H0; for &h in hs { s = (s ^ h).wrapping_mul(HP).rotate_left(17); } (s ^ (s >> 32)) as u32 }
 
+/// v2.4 P2: encoder memory budget in bytes: UPA_MEM_MB, else half of /proc/meminfo MemAvailable, else 4 GiB.
+pub fn mem_budget_bytes() -> u64 {
+    if let Some(m) = std::env::var("UPA_MEM_MB").ok().and_then(|v| v.parse::<u64>().ok()) { return m.max(64) << 20; }
+    #[cfg(target_os = "linux")] { if let Ok(s) = std::fs::read_to_string("/proc/meminfo") { for l in s.lines() { if let Some(r) = l.strip_prefix("MemAvailable:") {
+        if let Some(kb) = r.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()) { return (kb << 10) / 2; } } } } }
+    4 << 30
+}
+/// v2.4 P2: rough working set of one encode_file_raw plan (input segment batch as i64/u32 + per-thread chain buffers + output).
+fn plan_mem_est(p: &EncodeOptions, info: &crate::wav::WavInfo, nch: usize, th: usize) -> u64 {
+    let sr = info.sample_rate as f64; let total = info.data_len / info.block_align.max(1) as u64;
+    let fs = ((sr * p.frame_ms / 1000.0).round().max(16.0)) as u64; let seg = (fs * p.seg_frames as u64).min(total.max(1));
+    let seg_mem = seg * (nch as u64 + 2) * 16;
+    let batch = if info.float { seg * (nch as u64 + 2) * 12 } else { let kb = ((16 * th.max(1) + nch) / nch.max(1)).clamp(1, 64) as u64; (kb * seg_mem).min((768u64 << 20).max(seg_mem)) * 3 / 2 };
+    batch + seg * 24 * (th.max(1).min(nch) as u64) + (64 << 20)
+}
 fn chref(c: &Chan) -> ChRef<'_> { match c { Chan::I(v) => ChRef::I(v), Chan::F(v) => ChRef::F(v) } }
 /// v2.4: true when a needed Level 2 channel is root-solved (it then needs the root and every other channel).
 pub fn hdr_solve_needs(h: &Header, need: &[bool]) -> bool { h.branches.iter().enumerate().any(|(b, br)| need[b] && br.kind == BR_CHANNEL && h.solve.iter().any(|s| s.channel == br.channel)) }
@@ -304,8 +319,20 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     // use par_map over (segment, branch) chains and the root stereo search uses the per-plan budget for its candidate chains.
     let np = plans.len(); let th = o.threads.max(1); let per = ((th + np - 1) / np).max(1);
     let tmps: Vec<String> = (0..np).map(|i| format!("{}.plan{}.tmp", outp, i)).collect();
-    let res: Vec<Result<EncodeStats>> = if std::env::var("UPA_SERIAL_PLANS").is_ok() || th == 1 { plans.iter().zip(&tmps).map(|(p, t)| encode_file_raw(inp, t, p)).collect() } else {
-        std::thread::scope(|sc| { let hs: Vec<_> = plans.iter().zip(&tmps).map(|(p, t)| { let mut p = p.clone(); p.threads = per; sc.spawn(move || encode_file_raw(inp, t, &p)) }).collect();
+    // v2.4 P2: plans run under a memory budget (UPA_MEM_MB, default half of MemAvailable): a plan starts only when its estimated
+    // working set fits next to the running ones (or nothing else runs). Plans that alone exceed the budget are skipped unless
+    // they are the smallest one. Same plans, same bytes; only the schedule (and peak RSS) changes.
+    let budget = mem_budget_bytes(); let est: Vec<u64> = plans.iter().map(|p| plan_mem_est(p, &info, nch, th)).collect();
+    let min_est = est.iter().copied().min().unwrap_or(0);
+    let run: Vec<bool> = est.iter().map(|&m| m <= budget || m == min_est).collect();
+    if std::env::var_os("UPA_MEM_DEBUG").is_some() { eprintln!("mem budget {} MB, plan est MB {:?}", budget >> 20, est.iter().map(|m| m >> 20).collect::<Vec<_>>()); }
+    let res: Vec<Result<EncodeStats>> = if std::env::var("UPA_SERIAL_PLANS").is_ok() || th == 1 { plans.iter().zip(&tmps).zip(&run).map(|((p, t), &r)| if r { encode_file_raw(inp, t, p) } else { err("plan over memory budget") }).collect() } else {
+        let gate = (std::sync::Mutex::new(0u64), std::sync::Condvar::new()); let gate = &gate;
+        std::thread::scope(|sc| { let hs: Vec<_> = plans.iter().zip(&tmps).zip(est.iter().zip(&run)).map(|((p, t), (&m, &r))| { let mut p = p.clone(); p.threads = per; sc.spawn(move || {
+                if !r { return err("plan over memory budget"); }
+                { let mut u = gate.0.lock().unwrap_or_else(|e| e.into_inner()); while *u > 0 && *u + m > budget { u = gate.1.wait(u).unwrap_or_else(|e| e.into_inner()); } *u += m; }
+                let out = encode_file_raw(inp, t, &p);
+                { let mut u = gate.0.lock().unwrap_or_else(|e| e.into_inner()); *u -= m; } gate.1.notify_all(); out }) }).collect();
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| err("plan panicked"))).collect() }) };
     let mut best: Option<(EncodeStats, usize)> = None; let mut first_err = None;
     for (i, r) in res.into_iter().enumerate() { match r { Ok(st) => { if best.as_ref().map_or(true, |b| st.bytes < b.0.bytes) { best = Some((st, i)); } } Err(e) => { first_err.get_or_insert(e); } } }
@@ -451,7 +478,7 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
         }
         if let Some(spm) = &sp { for (li, &c) in leaf_chans.iter().enumerate() {
             let mut vals: Vec<&[i64]> = vec![]; let mut h = H0;
-            for (si, sd) in spm.series.iter().enumerate() { if sd.channel == c { let (a, b) = spatial::leaf_range(s, seg, sr, spm.md_rate, spm.values[si].len()); vals.push(&spm.values[si][a..b]); h = h_i(h, &spm.values[si][a..b]); } }
+            for (si, sd) in spm.series.iter().enumerate() { if sd.channel == c { let (a, b) = spatial::leaf_range(s, seg, sr, spm.md_rate, spm.values[si].len(), nseg as u64); vals.push(&spm.values[si][a..b]); h = h_i(h, &spm.values[si][a..b]); } }
             let blob = spatial::encode_leaf(&vals); w.write_all(&blob)?; pos += blob.len() as u64; br_tot[n_audio + li] += blob.len() as u64;
             index.extend((blob.len() as u32).to_le_bytes()); index.extend(fold(&[h]).to_le_bytes());
         } }
@@ -605,7 +632,7 @@ impl UpaFile {
             let chans: Vec<Chan> = (0..chb.len()).map(|bi| dec[bi * nsg + i].take().unwrap()).collect();
             if let Some(stt) = &sst { for (b, br) in hdr.branches.iter().enumerate() { if br.kind != BR_SPATIAL { continue; }
                 let idx: Vec<usize> = stt.series.iter().enumerate().filter(|(_, d)| d.channel == br.channel).map(|(i, _)| i).collect();
-                let lens: Vec<usize> = idx.iter().map(|&i| { let (a, z) = spatial::leaf_range(s as u64, seg, hdr.sample_rate, stt.md_rate, stt.series[i].len as usize); z - a }).collect();
+                let lens: Vec<usize> = idx.iter().map(|&i| { let (a, z) = spatial::leaf_range(s as u64, seg, hdr.sample_rate, stt.md_rate, stt.series[i].len as usize, hdr.nseg as u64); z - a }).collect();
                 let vals = spatial::decode_leaf(blobs[b].as_ref().unwrap(), &lens)?; let mut h = H0;
                 for (k, v) in idx.iter().zip(vals) { h = h_i(h, &v); svals[*k].extend(v); }
                 if fold(&[h]) != ent[b].1 { return err(format!("checksum mismatch: segment {} spatial leaf {}", s, b)); } } }
