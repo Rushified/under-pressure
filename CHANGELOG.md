@@ -12,12 +12,17 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   stems) when a pre-screen says it beats the root. Default preset: leadme128_60s (128 ch) 45.205 -> 42.461 %, t095 (5.1) -6.1 points,
   never larger on the 6-ch gauntlet tracks; decode time unchanged. UPA_NO_PARTNER=1 disables it.
 
+- Two-partner entries (SPEC 9.4): a side 2 entry may name a second partner (gq = 2, root slot R): root predictor input [x_p, x_q].
+
 ### Fixes
 - Spatial metadata: object series values past the end of the audio (e.g. a final keyframe at t = end) were silently dropped; the last
   segment's leaf now carries them (SPEC 6). Files that round-tripped before decode identically.
 - `upa decode` without arguments prints usage instead of panicking.
 
 ### Encoder
+- New ultra preset (`-p ultra`, Level::Ultra, FFI level 3; SPEC 9.5): one ~1 s-segment plan, LMS cascades <= 512 taps, two-partner
+  prediction for integer files with >= 64 channels; 3-63 channels compete with the max plans (size <= max). leadme128_60s: max 40.907 % ->
+  ultra 40.334 %, encode 2977 -> 79.6 s, RAM 9.70 GB -> 266 MB, decode 1t ~68 -> ~32 s, 8t ~16.3 -> ~4.8 s. 64 ch: 37.932 -> 36.847 %.
 - max plans run under a memory budget (UPA_MEM_MB; default 80% of MemAvailable). A plan starts only when its estimated working set fits
   next to the running ones; bytes are unchanged. Plans keep the v2.3.1 thread split, so a machine with enough RAM runs the same schedule.
 

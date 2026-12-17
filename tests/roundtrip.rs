@@ -133,3 +133,21 @@ fn v24_partner_channels_pair_and_downmix_root() {
     }
 }
 
+
+#[test]
+fn v24_ultra_two_partner_entries_bitexact() {
+    // 6 ch int24: ch5 = ch3 + ch4 + noise -> ultra picks a two-partner entry (slot L = 1, slot R = 2); full + selective decode bit-exact
+    let (nch, n) = (6usize, 48000 * 3 + 5); let mut r = Rng(99);
+    let mut f: Vec<Vec<f64>> = vec![vec![0.0; n]; nch];
+    for c in 0..5 { let mut s = 0.0; for t in 0..n { s = s * 0.99 + ((r.next() % 40001) as f64 - 20000.0); f[c][t] = s; } }
+    for t in 0..n { f[5][t] = f[3][t] + f[4][t] + ((r.next() % 41) as f64 - 20.0); }
+    let data: Vec<Vec<u32>> = f.iter().map(|x| x.iter().map(|&v| (v.clamp(-8388608.0, 8388607.0) as i32 as u32) & 0xffffff).collect()).collect();
+    let w = tmp("ultra_i24.wav"); write_wav(&w, nch as u16, 48000, false, &data);
+    let p = tmp("ultra_i24.upa"); let o = EncodeOptions::with_level(Level::Ultra); encode_file(&w, &p, &o).unwrap();
+    let h = UpaFile::open(&p).unwrap().hdr; assert_eq!(h.profile, PROFILE_V24);
+    assert!(h.solve.iter().any(|s| s.side == 2 && s.gq.iter().any(|&g| g == 2)), "two-partner entry chosen");
+    let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+    let (dec, _) = decode_all(&p, &all); assert_eq!(dec, data, "ultra file bit-exact");
+    for s in &h.solve { let (one, _) = decode_all(&p, &[Sel::Ch(s.channel)]); assert_eq!(one[0], data[s.channel as usize], "selective"); }
+}
+

@@ -25,7 +25,7 @@ fn root_arg(a: i32, b: i32) -> RootMode { if a >= 0 && b >= 0 { RootMode::Pair(a
 }
 /// level: 0 = fast (LMS presets 1-5), 1 = default (1-6), 2 = max (1-8 + long frames). UPA_ST_PRESETS still overrides.
 #[no_mangle] pub unsafe extern "C" fn upa_encode_file_level(in_wav: *const c_char, out_upa: *const c_char, spatial_json: *const c_char, level: i32, root_a: i32, root_b: i32) -> i32 {
-    let lv = match level { 0 => Level::Fast, 1 => Level::Default, 2 => Level::Max, _ => { set_err("level must be 0 (fast), 1 (default) or 2 (max)"); return -1; } };
+    let lv = match level { 0 => Level::Fast, 1 => Level::Default, 2 => Level::Max, 3 => Level::Ultra, _ => { set_err("level must be 0 (fast), 1 (default), 2 (max) or 3 (ultra)"); return -1; } };
     let r = std::panic::catch_unwind(|| {
         let (i, o) = match (cs(in_wav), cs(out_upa)) { (Some(i), Some(o)) => (i, o), _ => return Err("null path".to_string()) };
         let mut opt = EncodeOptions::with_level(lv);
