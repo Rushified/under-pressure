@@ -8,6 +8,10 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - Root-solved Level 2 channels (SPEC 9.1): with a static downmix root, up to two channels are predicted from the root minus the other channels.
   Full-length #100 (7.2.4 float 192 kHz): default 52.286 -> 47.962 %, max -> 47.785 % (WavPack -hhx6 50.725 %).
 
+- Partner-predicted Level 2 channels (SPEC 9.4): solve entries with side 2 predict an integer channel from one other channel (e.g. L/R
+  stems) when a pre-screen says it beats the root. Default preset: leadme128_60s (128 ch) 45.205 -> 42.461 %, t095 (5.1) -6.1 points,
+  never larger on the 6-ch gauntlet tracks; decode time unchanged. UPA_NO_PARTNER=1 disables it.
+
 ### Fixes
 - Spatial metadata: object series values past the end of the audio (e.g. a final keyframe at t = end) were silently dropped; the last
   segment's leaf now carries them (SPEC 6). Files that round-tripped before decode identically.

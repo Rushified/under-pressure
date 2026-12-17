@@ -55,7 +55,11 @@ pub const SOLVE_FRAC_F32: u32 = 16;
 #[derive(Clone, Copy)]
 pub enum ChRef<'a> { I(&'a [i64]), F(&'a [u32]) }
 pub fn solve_signal<'a>(sv: &Solve, d: &[i64], ch: &dyn Fn(usize) -> Option<ChRef<'a>>, float: bool) -> Vec<i64> {
-    let n = d.len(); let c = sv.channel as usize; let mut acc: Vec<f64> = d.iter().map(|&v| if float { v as f64 / 8388608.0 } else { v as f64 }).collect();
+    let n = d.len();
+    // v2.4 partner entry (side 2): the reference is another Level 2 channel's decoded samples (integer files), gq marks the partner.
+    if sv.side == 2 { let p = sv.gq.iter().position(|&g| g != 0).unwrap_or(0);
+        return match ch(p) { Some(ChRef::I(x)) => { let mut v = x[..n.min(x.len())].to_vec(); v.resize(n, 0); v } _ => vec![0; n] }; }
+    let c = sv.channel as usize; let mut acc: Vec<f64> = d.iter().map(|&v| if float { v as f64 / 8388608.0 } else { v as f64 }).collect();
     for (k, &g) in sv.gq.iter().enumerate() { if k == c || g == 0 { continue; } let gk = g as f64 / 16777216.0;
         match ch(k) { Some(ChRef::F(x)) => for i in 0..n.min(x.len()) { let v = f32::from_bits(x[i]); let v = if v.is_finite() { v as f64 } else { 0.0 }; acc[i] -= gk * v; },
             Some(ChRef::I(x)) => for i in 0..n.min(x.len()) { acc[i] -= gk * x[i] as f64; }, None => {} } }
@@ -105,9 +109,9 @@ impl Header {
         for _ in 0..np { let n = r.s()?; let k = r.u16()? as usize; let mut l = Vec::new(); for _ in 0..k { l.push(r.u16()?); } presets.push((n, l)); }
         let spatial_off = r.u64()?; let spatial_len = r.u64()?;
         let mut solve = Vec::new();
-        if profile >= crate::PROFILE_V24 { let ns = r.u16()? as usize; if ns > 2 { return err("solve table"); }
+        if profile >= crate::PROFILE_V24 { let ns = r.u16()? as usize; if ns > channels as usize { return err("solve table"); }
             for _ in 0..ns { let channel = r.u16()?; let side = r.u8()?; let mut gq = Vec::with_capacity(channels as usize); for _ in 0..channels { gq.push(r.u32()? as i32); }
-                if channel >= channels || side > 1 || gq[channel as usize] == 0 { return err("bad solve entry"); } solve.push(Solve { channel, side, gq }); } }
+                if channel >= channels || side > 2 || (side < 2 && gq[channel as usize] == 0) || (side == 2 && (gq.iter().filter(|&&g| g != 0).count() != 1 || gq[channel as usize] != 0)) { return err("bad solve entry"); } solve.push(Solve { channel, side, gq }); } }
         if frame_size == 0 || frames_per_seg == 0 { return err("bad frame size"); }
         // v1.1 hardening: bound every size before anything is allocated from it
         if frame_size > 1 << 20 || frames_per_seg > 1 << 16 || channels == 0 || channels > 4096 || branches.is_empty() || branches.len() > 8192 { return err("header limits"); }
@@ -118,8 +122,12 @@ impl Header {
         if sample_rate == 0 || sample_rate > 16_000_000 { return err("bad sample rate"); }
         if branches[0].kind != BR_ROOT { return err("first branch must be the stereo root"); }
         for b in &branches { if b.kind > BR_SPATIAL || (b.kind != BR_ROOT && b.channel >= channels) { return err("bad branch"); } }
-        for s in &solve { if !(root_mode == ROOT_DOWNMIX || root_mode == ROOT_DOWNMIX_I24) || !root_pred || !branches.iter().any(|b| b.kind == BR_CHANNEL && b.channel == s.channel)
-            || solve.iter().filter(|t| t.channel == s.channel || t.side == s.side).count() != 1 { return err("bad solve entry"); } }
+        let is_l2 = |c: u16| branches.iter().any(|b| b.kind == BR_CHANNEL && b.channel == c);
+        if solve.windows(2).any(|w| w[0].side < 2 && w[1].side == 2) { return err("bad solve order"); }
+        for s in &solve { if s.side == 2 { let p = s.gq.iter().position(|&g| g != 0).unwrap_or(0) as u16;
+                if format == FMT_F32 || !root_pred || !is_l2(s.channel) || !is_l2(p) || solve.iter().any(|t| t.channel == p) || solve.iter().filter(|t| t.channel == s.channel).count() != 1 { return err("bad partner entry"); } continue; }
+            if !(root_mode == ROOT_DOWNMIX || root_mode == ROOT_DOWNMIX_I24) || !root_pred || !is_l2(s.channel)
+            || solve.iter().filter(|t| t.channel == s.channel || (t.side == s.side)).count() != 1 { return err("bad solve entry"); } }
         let seg = frame_size as u64 * frames_per_seg as u64;
         if total_samples > 1 << 40 || nseg as u64 != (total_samples + seg - 1) / seg { return err("segment count mismatch"); }
         Ok(Header { sample_rate, format, profile, channels, frame_size, frames_per_seg, total_samples, nseg, root_mode, root_a, root_b, root_pred, branches, presets, spatial_off, spatial_len, solve })
@@ -282,11 +290,53 @@ fn plan_mem_est(p: &EncodeOptions, info: &crate::wav::WavInfo, nch: usize, th: u
     batch + seg * 24 * (th.max(1).min(nch) as u64) + (64 << 20)
 }
 fn chref(c: &Chan) -> ChRef<'_> { match c { Chan::I(v) => ChRef::I(v), Chan::F(v) => ChRef::F(v) } }
-/// v2.4: true when a needed Level 2 channel is root-solved (it then needs the root and every other channel).
-pub fn hdr_solve_needs(h: &Header, need: &[bool]) -> bool { h.branches.iter().enumerate().any(|(b, br)| need[b] && br.kind == BR_CHANNEL && h.solve.iter().any(|s| s.channel == br.channel)) }
+/// v2.4: expand a branch selection for Solve entries. A needed root-solved channel (side 0/1) needs the root and every other channel;
+/// a needed partner-predicted channel (side 2) needs its partner's branch (partners are never solve targets, so depth is 1).
+pub fn hdr_expand_needs(h: &Header, need: &mut [bool]) {
+    let mut all = false; let mut add = vec![];
+    for (b, br) in h.branches.iter().enumerate() { if !need[b] || br.kind != BR_CHANNEL { continue; }
+        for s in h.solve.iter().filter(|s| s.channel == br.channel) {
+            if s.side < 2 { all = true; } else if let Some(p) = s.gq.iter().position(|&g| g != 0) {
+                if let Some(pb) = h.branches.iter().position(|x| x.kind == BR_CHANNEL && x.channel as usize == p) { add.push(pb); } } } }
+    if all { for (b, br) in h.branches.iter().enumerate() { if br.kind == BR_CHANNEL || br.kind == BR_ROOT { need[b] = true; } } }
+    for b in add { need[b] = true; }
+}
 fn seg_energy(sg: &Seg, e: &mut [f64]) { match sg { Seg::I(v) => for (c, x) in v.iter().enumerate() { e[c] += x.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>(); },
     Seg::F(v) => for (c, x) in v.iter().enumerate() { e[c] += x.iter().map(|&b| { let a = f32::from_bits(b) as f64; if a.is_finite() { a * a } else { 0.0 } }).sum::<f64>(); } } }
 /// v2.4: pick root-solved channels. Score = log(rms_c * g_c) (bits saved grow with level and gain). Ordered pair (first, second) needs first.gq[second] == 0.
+/// v2.4 partner pre-screen (encoder only). A partner replaces the channel's root predictor input ([L, R] -> [s, s]), so a pair is worth it
+/// only when the partner predicts the channel better than the root does. On 3 probe windows of 1 s of second-difference signals:
+/// E_root = residual energy of the channel after least squares on the root signals (rw = per-channel root L/R weights; none = no root),
+/// E_p = |t|^2 (1 - rho^2) for partner p; gain = 0.5 log2(E_root / E_p) bits/sample. Greedy by gain over directed pairs with
+/// gain >= UPA_PARTNER_MIN (default 0.25): a channel becomes a target when it is neither a target nor a partner and its partner is not a
+/// target (tree depth 1).
+fn choose_partners(inp: &str, l2: &[bool], total: u64, sr: u32, rw: Option<&[(f64, f64)]>) -> Result<Vec<(usize, usize)>> {
+    let nch = l2.len(); let w = (sr as u64).min(total / 3).max(1); let mut rdr = PcmReader::open(inp)?;
+    let mut sig: Vec<Vec<f64>> = vec![vec![]; nch];
+    for k in 0..3u64 { let st = (total.saturating_sub(w)) * (2 * k + 1) / 6; if let Seg::I(v) = rdr.read_seg(st, w as usize, 1)? {
+        for c in 0..nch { let x = &v[c]; for i in 2..x.len() { sig[c].push((x[i] - 2 * x[i - 1] + x[i - 2]) as f64); } } } }
+    let n = sig.iter().map(|s| s.len()).min().unwrap_or(0);
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a[..n].iter().zip(&b[..n]).map(|(x, y)| x * y).sum() };
+    let en: Vec<f64> = sig.iter().map(|s| dot(s, s)).collect();
+    let eroot: Vec<f64> = match rw { None => en.clone(), Some(rw) => {
+        let mut rl = vec![0f64; n]; let mut rr = vec![0f64; n];
+        for c in 0..nch { let (gl, gr) = rw[c]; if gl == 0.0 && gr == 0.0 { continue; } for i in 0..n { rl[i] += gl * sig[c][i]; rr[i] += gr * sig[c][i]; } }
+        let (a11, a12, a22) = (dot(&rl, &rl), dot(&rl, &rr), dot(&rr, &rr)); let det = a11 * a22 - a12 * a12;
+        (0..nch).map(|c| { let (b1, b2) = (dot(&sig[c], &rl), dot(&sig[c], &rr));
+            let expl = if det.abs() > 1e-9 * (a11 * a22).max(1e-300) { (a22 * b1 * b1 - 2.0 * a12 * b1 * b2 + a11 * b2 * b2) / det }
+                else if a11 > 0.0 { b1 * b1 / a11 } else if a22 > 0.0 { b2 * b2 / a22 } else { 0.0 };
+            (en[c] - expl).max(en[c] * 1e-6) }).collect() } };
+    let thr: f64 = std::env::var("UPA_PARTNER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
+    let mut pairs = vec![];
+    for a in 0..nch { if !l2[a] || en[a] <= 0.0 { continue; } for b in a + 1..nch { if !l2[b] || en[b] <= 0.0 { continue; }
+        let d = dot(&sig[a], &sig[b]); let r2 = (d * d / (en[a] * en[b])).min(1.0 - 1e-6);
+        for (t, p) in [(a, b), (b, a)] { let g = 0.5 * (eroot[t] / (en[t] * (1.0 - r2))).log2(); if g >= thr { pairs.push((g, t, p)); } } } }
+    pairs.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+    let mut target = vec![false; nch]; let mut hub = vec![false; nch]; let mut out = vec![];
+    for (g, t, p) in pairs { if !target[t] && !hub[t] && !target[p] { target[t] = true; hub[p] = true; out.push((t, p));
+        if std::env::var_os("UPA_PARTNER_DEBUG").is_some() { eprintln!("partner ch{} <- ch{} gain {:.2} bit", t, p, g); } } }
+    Ok(out)
+}
 fn choose_solve(d: &Downmix, energy: &[f64], is_int: bool) -> Vec<Solve> {
     let nch = energy.len(); if nch < 3 { return vec![]; }
     let scale = if is_int { d.master * 16777216.0 } else { d.master * 2.0 };
@@ -382,6 +432,17 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
     let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_V2, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
         total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, solve: solve.clone(), root_pred: o.root_pred && (is_int || root_mode == ROOT_DOWNMIX_I24) && root_mode != ROOT_MONO, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
+    if is_int && hdr.root_pred && std::env::var_os("UPA_NO_PARTNER").is_none() && nch >= 4 && frame::STATEFUL.load(std::sync::atomic::Ordering::Relaxed) {
+        let excl: Vec<u16> = hdr.solve.iter().map(|s| s.channel).collect();
+        let l2: Vec<bool> = (0..nch).map(|c| hdr.branches.iter().any(|b| b.kind == BR_CHANNEL && b.channel as usize == c) && !excl.contains(&(c as u16))).collect();
+        let rw: Option<Vec<(f64, f64)>> = if !hdr.root_pred { None } else if root_mode == ROOT_PAIR {
+            Some((0..nch).map(|c| (if c as u16 == ra { 1.0 } else { 0.0 }, if c as u16 == rb { 1.0 } else { 0.0 })).collect()) }
+            else if let Some(d) = &dm { Some(d.stat.clone()) } else { None };
+        let pr = choose_partners(inp, &l2, total, sr, rw.as_deref())?; // partner entries come first: a root-solved channel's signal reads every other channel, partner targets included (SPEC 9.4)
+        let mut tab: Vec<Solve> = pr.into_iter().map(|(c, p)| { let mut gq = vec![0i32; nch]; gq[p] = 1; Solve { channel: c as u16, side: 2, gq } }).collect();
+        tab.extend(hdr.solve.drain(..)); hdr.solve = tab;
+    }
+    let solve = hdr.solve.clone();
     if !solve.is_empty() { hdr.profile = crate::PROFILE_V24; }
     let hb = hdr.to_bytes(); let il = hdr.index_len();
     let mut file = File::create(outp)?; file.write_all(&hb)?; file.write_all(&vec![0u8; il])?;
@@ -608,7 +669,7 @@ impl UpaFile {
         let any_ch = sel.iter().any(|s| matches!(s, Sel::Ch(_)));
         need[0] = sel.contains(&Sel::Root) || (hdr.root_pred && any_ch);
         for s in sel { if let Sel::Ch(c) = s { need[self.branch_of_channel(*c).unwrap()] = true; } }
-        if hdr_solve_needs(&hdr, &need) { for (b, br) in hdr.branches.iter().enumerate() { if br.kind == BR_CHANNEL || br.kind == BR_ROOT { need[b] = true; } } }
+        hdr_expand_needs(&hdr, &mut need);
         let mut sst = None; let mut svals: Vec<Vec<i64>> = vec![];
         if want_spatial && hdr.spatial_len > 0 {
             let sb = self.read_at(hdr.spatial_off, hdr.spatial_len as usize)?; let st = spatial::parse_static(&sb)?;
@@ -781,7 +842,7 @@ impl UpaFile {
         let any_ch = sel.iter().any(|s| matches!(s, Sel::Ch(_)));
         need[0] = sel.contains(&Sel::Root) || (self.hdr.root_pred && any_ch);
         for s in sel { if let Sel::Ch(c) = s { match self.branch_of_channel(*c) { Some(b) => need[b] = true, None => return err(format!("no such channel {}", c)) } } }
-        if hdr_solve_needs(&self.hdr, &need) { for (b, br) in self.hdr.branches.iter().enumerate() { if br.kind == BR_CHANNEL || br.kind == BR_ROOT { need[b] = true; } } }
+        hdr_expand_needs(&self.hdr, &mut need);
         Ok(need)
     }
     /// Samples per channel in segment seg.

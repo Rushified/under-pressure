@@ -112,3 +112,24 @@ fn v24_root_solved_channels_float_and_int() {
     for k in [hl - 1, hl - 5, hl - 4 * nch - 2] { let mut bad = b.clone(); bad[k] ^= 0xff; let _ = UpaFile::from_bytes(bad).map(|mut u| { let _ = u.decode(&all, 2, false, &mut |_, _| Ok(())); }); }
     b.truncate(hl - 3); assert!(UpaFile::from_bytes(b).is_err());
 }
+
+#[test]
+fn v24_partner_channels_pair_and_downmix_root() {
+    // 6 ch int24: independent random walks, ch5 = ch4 + small noise -> partner entry (side 2) ch5 <- ch4; full + selective decode bit-exact,
+    // with a pair root and with a downmix root (root-solve entries follow the partner entries).
+    let (nch, n) = (6usize, 48000 * 3 + 77); let mut r = Rng(777);
+    let mut f: Vec<Vec<f64>> = vec![vec![0.0; n]; nch];
+    for c in 0..5 { let mut s = 0.0; for t in 0..n { s = s * 0.995 + ((r.next() % 40001) as f64 - 20000.0); f[c][t] = s; } }
+    for t in 0..n { f[5][t] = f[4][t] + ((r.next() % 101) as f64 - 50.0); }
+    let data: Vec<Vec<u32>> = f.iter().map(|x| x.iter().map(|&v| (v.clamp(-8388608.0, 8388607.0) as i32 as u32) & 0xffffff).collect()).collect();
+    let w = tmp("partner_i24.wav"); write_wav(&w, nch as u16, 48000, false, &data);
+    let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+    for (k, root) in [RootMode::Pair(0, 1), RootMode::Downmix].into_iter().enumerate() {
+        let p = tmp(&format!("partner_{}.upa", k)); let mut o = EncodeOptions::default(); o.root = root; encode_file(&w, &p, &o).unwrap();
+        let h = UpaFile::open(&p).unwrap().hdr; assert_eq!(h.profile, PROFILE_V24);
+        assert!(h.solve.iter().any(|s| s.side == 2 && ((s.channel == 5 && s.gq[4] != 0) || (s.channel == 4 && s.gq[5] != 0))), "partner pair 4/5 chosen");
+        let (dec, _) = decode_all(&p, &all); assert_eq!(dec, data, "partner file bit-exact");
+        for s in &h.solve { let (one, _) = decode_all(&p, &[Sel::Ch(s.channel)]); assert_eq!(one[0], data[s.channel as usize], "selective"); }
+    }
+}
+

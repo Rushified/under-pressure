@@ -203,9 +203,9 @@ Everything in 0x01-0x04 is unchanged and still decodes. A 2.4 encoder writes 0x0
 ### 9.1 Root-solved Level 2 channels
 A downmix root (root_mode 0 or 3) is a known linear mix of the channels, so it carries about two channels of information that the
 Level 2 branches would otherwise code again. In 0x05 up to two Level 2 channels are **solved** from it.
-* **Header**: after spatial_off / spatial_len, `n_solve u16` (0..2), then per entry `channel u16, side u8` (0 = root L, 1 = root R) and
-  `channels x gq i32` (Q24 gains). Decoders must reject: side > 1, channel >= channels, gq[channel] = 0, a channel that is not a Level 2
-  channel branch, a root_mode other than 0/3, root_pred = 0, two entries with the same channel or side, and (two entries) gq0[channel1] != 0
+* **Header**: after spatial_off / spatial_len, `n_solve u16` (0..channels), then per entry `channel u16, side u8` (0 = root L, 1 = root R,
+  2 = partner entry, 9.4) and `channels x gq i32` (Q24 gains). At most two entries have side 0/1. Decoders must reject: side > 2; for side 0/1 entries: channel >= channels, gq[channel] = 0, a channel that is not a Level 2
+  channel branch, a root_mode other than 0/3, root_pred = 0, two entries with the same channel or side, and (two side 0/1 entries) gq0[channel1] != 0
   (the first entry must not depend on the second).
 * **Solved signal** for entry (c, side, gq) over a segment, with D = the decoded root substream of that side and x_k the decoded samples of
   every other channel (k != c, gq[k] != 0; the first entry's solved channel counts as decoded for the second entry):
@@ -223,6 +223,25 @@ Level 2 branches would otherwise code again. In 0x05 up to two Level 2 channels 
   sum ln(rms_c * g_c) under the ordering rule. `UPA_NO_SOLVE=1` disables it.
   Measured (#100 7.2.4 f32 192 kHz, 30 s excerpt): default 48.974 -> 44.805 %, max 48.696 -> 44.570 %; full length default 52.286 -> 47.962 %
   (WavPack -hhx6 50.725 %). A joint two-side solve of the first entry measured only -0.07 points more and was not adopted.
+
+### 9.4 Partner-predicted Level 2 channels (side 2)
+A stem split into L/R files, a doubled mic or an object and its bus often predict each other much better than the root does. A **partner
+entry** (channel c, side 2, gq) predicts Level 2 channel c from one other Level 2 channel p, the only index with gq[p] != 0 (gq[c] = 0).
+* **Rules** (decoders must reject otherwise): integer formats only, root_pred = 1, c and p are Level 2 channel branches, p is not the channel
+  of any solve entry (depth 1), c appears in one entry only, and every side 2 entry precedes every side 0/1 entry in the table.
+* **Use**: the solved signal is p's decoded samples, s = x_p; channel c's frames decode as in 9.1 with root predictor input [s, s]
+  (replacing [L, R] for that channel). The gq value is only a marker in profile 0x05 (encoders write 1).
+* **Decode order**: non-solved channels, then entries in table order (partner entries first; a root-solved channel's signal reads every
+  other channel, partner targets included). Selective decode of c also needs branch p (and the root when root_pred); unlike 9.1 it does not
+  need every channel.
+* Encoder (not normative): on 3 probe windows of 1 s of second-difference signals, E_root = residual energy of c after least squares on
+  the two root signals (pair root: the root channels; downmix: the static downmix gains), E_p = |c|^2 (1 - rho_cp^2);
+  gain = 0.5 log2(E_root / E_p) bits/sample. Directed pairs with gain >= 0.25 (UPA_PARTNER_MIN) are taken greedily by gain, keeping depth 1.
+  O(N^2) pre-screen over 3 s of samples. On by default for integer files with >= 4 channels and stateful chains; UPA_NO_PARTNER=1 disables it.
+  Measured (default preset, same build): leadme128_60s (128 ch int24 48 kHz, pair root) 45.205 -> 42.461 % (61 partners), decode 1t 33.2 -> 32.4 s,
+  8t 6.66 -> 6.10 s; 6-ch gauntlet tracks t088-t099: t095 53,395,696 -> 46,645,082 B (-6.1 points), t094 63,460,076 -> 63,156,011 B,
+  the other ten unchanged (no pair passed the threshold). A threshold of 0 found more wins (t097 -5 %) but also losses (t092 +0.6 %), so 0.25 is kept.
+  A correlation-only rule (no root comparison) lost up to +1.9 % (t093) because a partner replaces the root input.
 
 ### 9.2 Encoder memory budget (not normative)
 At `max` the encoder runs several plans and keeps the smallest. Since 2.4 each plan has an estimated working set (input batch + per-thread chain
