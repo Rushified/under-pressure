@@ -1,6 +1,6 @@
 # Under Pressure v2.3.1 — 100-track full-length benchmark (v2 track set)
 
-Full-length inputs of the v2 gauntlet (same 100 tracks, identical PCM sizes/channels/rates as `100_track_full_benchmark_v2.csv`). v1.2.1, FLAC and WavPack columns are reused from that CSV (same inputs). v1.3.1 and v2.3.1 (`cfa1e8a`) were run with `exp/r11/run.py` (2 workers x 4 threads). Weighted % = sum(compressed)/sum(PCM).
+Full-length inputs of the v2 gauntlet (same 100 tracks, identical PCM sizes/channels/rates as `100_track_full_benchmark_v2.csv`). v1.2.1, FLAC and WavPack columns are reused from that CSV (same inputs). v1.3.1 and v2.3.1 (`cfa1e8a`) were run with `bench/reproduce/run.py` (2 workers x 4 threads). Weighted % = sum(compressed)/sum(PCM).
 
 Speed columns are medians of per-track multiples of real time (xRT). v2.3.1/v1.3.1 were run at 2 workers x 4 threads; the original v2 run used its own harness (8 threads), and the original CSV has no v1.2.1/FLAC/WavPack encode times, so speeds are indicative only and not strictly comparable across versions. #93 max (24-bit 5.1) was OOM-killed in the parallel run and was re-encoded alone with 4 threads, bit-exact verified; its retry row is used here.
 

@@ -2,7 +2,7 @@
 
 **Original lossless hi-res & 360° spatial audio compression format — Rust/C codec library, streaming C ABI, and live WebAssembly player.**
 
-[▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v2.3.1
+[▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v2.3.1 · [Release v2.3.1](https://github.com/Rushified/under-pressure/releases/tag/v2.3.1) · [100-track benchmark](bench/100_track_full_benchmark_v2.3.1.md) · [Reproduce the benchmark](bench/reproduce/REPRODUCING.md)
 
 `libunderpressure` is the reference encoder/decoder. Every sample is restored **bit-exact** (16-bit or 24-bit integer, or 32-bit float), and per-segment checksums are verified on every decode.
 
@@ -32,7 +32,7 @@ Every level writes the same bitstream and decodes with the same decoder; the lev
 
 ## Benchmarks: v2.3.1 on the 100-track full-length gauntlet
 
-Full-length inputs of the v2 100-track gauntlet (identical PCM sizes, channels and sample rates). Weighted % = sum(compressed)/sum(PCM). The floor is the best real result per track among all listed codecs and versions, because no estimator lower bound exists for the full-length tracks; where v2.3.1 max is itself the best, its gap is 0.000. Speed is the median per-track multiple of real time; v2.3.1 and v1.3.1 ran at 4 threads, the original v1.2.1 run at 8 threads, so speeds are indicative only. All 300 v2.3.1 encodes (100 tracks x 3 presets) and all 300 v1.3.1 encodes pass `upa verify` bit-exact plus PCM MD5. #93 max (24-bit 5.1) was OOM-killed while encoding alongside another job; it was re-run alone with 4 threads and passed both checks (peak RSS about 7.78 GB). Full per-track data: `bench/100_track_full_benchmark_v2.3.1.csv`; details in `bench/100_track_full_benchmark_v2.3.1.md`.
+Full-length inputs of the v2 100-track gauntlet (identical PCM sizes, channels and sample rates). Weighted % = sum(compressed)/sum(PCM). The floor is the best real result per track among all listed codecs and versions, because no estimator lower bound exists for the full-length tracks; where v2.3.1 max is itself the best, its gap is 0.000. Speed is the median per-track multiple of real time; v2.3.1 and v1.3.1 ran at 4 threads, the original v1.2.1 run at 8 threads, so speeds are indicative only. All 300 v2.3.1 encodes (100 tracks x 3 presets) and all 300 v1.3.1 encodes pass `upa verify` bit-exact plus PCM MD5. #93 max (24-bit 5.1) was OOM-killed while encoding alongside another job; it was re-run alone with 4 threads and passed both checks (peak RSS about 7.78 GB). Full per-track data: `bench/100_track_full_benchmark_v2.3.1.csv`; details in `bench/100_track_full_benchmark_v2.3.1.md`. To repeat the benchmark yourself, see [`bench/reproduce/REPRODUCING.md`](bench/reproduce/REPRODUCING.md).
 
 ### Overall
 
