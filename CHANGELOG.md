@@ -32,8 +32,12 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - Fused rANS + adapt raw-bit decode in one loop (the two dependency chains overlap), per-thread cached rANS slot table, branchless
   renormalisation: 1-thread decode full #100 default 12.4 -> 11.6 s (WavPack -hhx6 11.24 s), leadme128_60s 30.8 -> 28.9 s; bit-identical.
   UPA_NO_FUSE=1 uses the separate loops.
+- PCM interleave in 256-sample time tiles (each channel pass stays in cache): 1-thread decode full #100 default 11.15 -> 10.84 s median
+  of 5 (WavPack -hhx6 11.24 s), leadme128_60s 28.80 -> 27.91 s; same bytes.
 
 ### CLI
+- Preset lineup: the CLI offers `--level default|max`; `fast` is kept as an alias for default and `-p` as a short form of `--level`
+  (`-p fast` == default). The library `Level::Fast` and FFI level 0 are unchanged for existing callers (deprecated).
 - `--channels` accepts group / preset names (e.g. `--channels strings,root`).
 
 ## [2.3.1] - unreleased

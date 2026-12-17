@@ -882,16 +882,21 @@ pub fn interleave(chs: &[Chan], out: &mut Vec<u8>) {
     // v1.2 decode speed: write each channel with a fixed stride into a pre-sized buffer (no per-sample match / push)
     let bps = match &chs[0] { Chan::I(_) => 3, Chan::F(_) => 4 }; let base = out.len(); out.resize(base + n * nc * bps, 0);
     let o = &mut out[base..];
-    for (ci, c) in chs.iter().enumerate() { match c {
-        Chan::I(v) => for (t, &x) in v.iter().enumerate().take(n) { let p = (t * nc + ci) * bps; let b = (x as i32).to_le_bytes(); o[p] = b[0]; o[p + 1] = b[1]; o[p + 2] = b[2]; },
-        Chan::F(v) => for (t, &x) in v.iter().enumerate().take(n) { let p = (t * nc + ci) * bps; o[p..p + 4].copy_from_slice(&x.to_le_bytes()); } } }
+    // v2.4 P3 step 6: time tiles of 256 samples so every channel pass writes into a cache-resident block (a segment's output is
+    // several MB; one full pass per channel missed the cache every time). Same bytes.
+    const TB: usize = 256;
+    for t0 in (0..n).step_by(TB) { let t1 = (t0 + TB).min(n);
+        for (ci, c) in chs.iter().enumerate() { match c {
+            Chan::I(v) => for t in t0..t1 { let p = (t * nc + ci) * bps; let b = (v[t] as i32).to_le_bytes(); o[p] = b[0]; o[p + 1] = b[1]; o[p + 2] = b[2]; },
+            Chan::F(v) => for t in t0..t1 { let p = (t * nc + ci) * bps; o[p..p + 4].copy_from_slice(&v[t].to_le_bytes()); } } } }
 }
 /// v1.2: interleave FMT_INT16 channels (24-bit-scale samples) to 16-bit little-endian PCM.
 pub fn interleave16(chs: &[Chan], out: &mut Vec<u8>) {
     if chs.is_empty() { return; }
     let n = match &chs[0] { Chan::I(v) => v.len(), Chan::F(v) => v.len() }; let nc = chs.len();
     let base = out.len(); out.resize(base + n * nc * 2, 0); let o = &mut out[base..];
-    for (ci, c) in chs.iter().enumerate() { if let Chan::I(v) = c { for (t, &x) in v.iter().enumerate().take(n) { let p = (t * nc + ci) * 2; o[p..p + 2].copy_from_slice(&((x >> 8) as i16).to_le_bytes()); } } }
+    for t0 in (0..n).step_by(256) { let t1 = (t0 + 256).min(n);
+        for (ci, c) in chs.iter().enumerate() { if let Chan::I(v) = c { for t in t0..t1 { let p = (t * nc + ci) * 2; o[p..p + 2].copy_from_slice(&((v[t] >> 8) as i16).to_le_bytes()); } } } }
 }
 /// Decode a selection to a WAV file (or raw PCM when raw=true). Returns decode stats.
 pub fn decode_to_file(upa: &str, out: &str, sel: &[Sel], raw: bool, threads: usize) -> Result<DecodeStats> {

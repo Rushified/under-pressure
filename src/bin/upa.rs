@@ -18,7 +18,7 @@ fn parse_sel(s: &str, u: &UpaFile) -> Result<Vec<Sel>> {
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = vec![]; let mut fl: HashMap<String, String> = HashMap::new(); let mut i = 1;
-    while i < args.len() { let a = &args[i]; if let Some(k) = a.strip_prefix("--") { if matches!(k, "raw" | "no-root-pred" | "spatial-out") { fl.insert(k.into(), "1".into()); } else { fl.insert(k.into(), args.get(i + 1).cloned().unwrap_or_default()); i += 1; } } else { pos.push(a.clone()); } i += 1; }
+    while i < args.len() { let a = &args[i]; let a = if a == "-p" { "--level" } else { a.as_str() }; if let Some(k) = a.strip_prefix("--") { if matches!(k, "raw" | "no-root-pred" | "spatial-out") { fl.insert(k.into(), "1".into()); } else { fl.insert(k.into(), args.get(i + 1).cloned().unwrap_or_default()); i += 1; } } else { pos.push(a); } i += 1; }
     let th: usize = fl.get("threads").and_then(|t| t.parse().ok()).unwrap_or_else(par::threads_default);
     match args.get(0).map(|s| s.as_str()) {
         Some("encode") => {
@@ -32,7 +32,9 @@ fn run() -> Result<()> {
               if std::env::var("UPA_NO_WASTED").is_ok() { underpressure::frame::WASTED.store(false, Relaxed); }
               if std::env::var("UPA_NO_SPARSE").is_ok() { underpressure::frame::SPARSE.store(false, Relaxed); }
               if std::env::var("UPA_NO_FLOAT_CHAIN").is_ok() { underpressure::frame::FLOAT_CHAIN.store(false, Relaxed); } }
-            if let Some(v) = fl.get("level") { o.set_level(Level::parse(v).ok_or_else(|| UpaError(format!("--level must be fast|default|max, got {:?}", v)))?); }
+            if let Some(v) = fl.get("level") { // v2.4: the CLI lineup is default | max; "fast" is an alias for default (-p = --level)
+                let v = if v.eq_ignore_ascii_case("fast") { "default" } else { v.as_str() };
+                o.set_level(Level::parse(v).ok_or_else(|| UpaError(format!("--level (-p) must be default|max (fast = default), got {:?}", v)))?); }
             if let Some(v) = fl.get("frame-ms") { o.frame_ms = v.parse().map_err(|_| UpaError("frame-ms".into()))?; }
             if let Some(v) = fl.get("seg-frames") { o.seg_frames = v.parse().map_err(|_| UpaError("seg-frames".into()))?; }
             if fl.contains_key("frame-ms") || fl.contains_key("seg-frames") || std::env::var("UPA_ST_PRESETS").is_ok() || std::env::var("UPA_NO_TUNING").is_ok() { o.material_tuning = false; }
@@ -88,7 +90,7 @@ fn run() -> Result<()> {
             for (b, br) in h.branches.iter().enumerate() { println!("  [{}] L{} kind={} ch={} {} bytes={}", b, br.level, br.kind, br.channel, br.name, tot[b]); }
             for (n, l) in &h.presets { println!("  preset {} = {:?}", n, l); }
         }
-        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: 16-bit master (long frames, presets 1-8; other input 1-5) | default (omitted): general (16-bit long frames 1-6, 24-bit 1-7, float pair-root chains) | max: 24-bit+/float/spatial, tries several plans in parallel, keeps the smallest
+        _ => { eprintln!("usage: upa encode <in.wav> <out.upa> [--level|-p default|max (fast = default)] [--root auto|downmix|pair:a,b] [--spatial f.json] [--threads n]\n       upa decode|verify|info ...\n  --level fast: 16-bit master (long frames, presets 1-8; other input 1-5) | default (omitted): general (16-bit long frames 1-6, 24-bit 1-7, float pair-root chains) | max: 24-bit+/float/spatial, tries several plans in parallel, keeps the smallest
   --root-bits 24|16: precision of the downmix root of float files (default 24); UPA_ST_PRESETS=1,2,.. overrides\n  --root auto (omitted): stereo input -> pair:0,1 (no redundant branches); mono / >2 ch -> downmix"); std::process::exit(2); }
     }
     Ok(())

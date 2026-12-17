@@ -233,7 +233,7 @@ gcc -Iinclude ctest/test.c target/release/libunderpressure.a -lpthread -ldl -lm 
 CLI:
 
 ```sh
-upa encode in.wav out.upa [--level fast|default|max] [--root auto|downmix|pair:a,b] [--spatial in.spatial.json] [--preset "bed=0-7;objects=8-11"] [--threads N]
+upa encode in.wav out.upa [--level|-p default|max]  (v2.4: fast = alias for default) [--root auto|downmix|pair:a,b] [--spatial in.spatial.json] [--preset "bed=0-7;objects=8-11"] [--threads N]
 upa decode in.upa out.wav --channels root|all|0-7|preset:bed
 upa verify in.wav in.upa [--channels root] [--spatial in.spatial.json]
 upa info in.upa

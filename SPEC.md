@@ -229,6 +229,8 @@ The LPC restore runs a per-order specialised loop (orders 1-32) with the same wr
 The stateful frame decoder reads the rANS symbols and the adapt raw bits in one fused loop with a per-thread cached slot table and branchless
 renormalisation while 4 bytes remain; values and error conditions for valid streams are unchanged (UPA_NO_FUSE=1 = separate loops).
 
+PCM output is interleaved in 256-sample time tiles (no format effect).
+
 ### 9.4 Partner-predicted Level 2 channels (side 2)
 A stem split into L/R files, a doubled mic or an object and its bus often predict each other much better than the root does. A **partner
 entry** (channel c, side 2, gq) predicts Level 2 channel c from one other Level 2 channel p, the only index with gq[p] != 0 (gq[c] = 0).
