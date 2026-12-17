@@ -151,3 +151,22 @@ fn v24_ultra_two_partner_entries_bitexact() {
     for s in &h.solve { let (one, _) = decode_all(&p, &[Sel::Ch(s.channel)]); assert_eq!(one[0], data[s.channel as usize], "selective"); }
 }
 
+
+#[test]
+fn v24_float_partner_entries_bitexact() {
+    // 6 ch float32 with an int24 downmix root: ch5 = ch4 + small noise -> float partner entry (side 2); full + selective decode bit-exact
+    let (nch, n) = (6usize, 48000 * 3 + 11); let mut r = Rng(31337);
+    let mut f: Vec<Vec<f32>> = vec![vec![0.0; n]; nch];
+    for c in 0..5 { let mut s = 0.0f32; for t in 0..n { s = s * 0.995 + ((r.next() % 2001) as f32 - 1000.0) * 2e-5; f[c][t] = s; } }
+    for t in 0..n { f[5][t] = f[4][t] + ((r.next() % 201) as f32 - 100.0) * 1e-7; }
+    f[2][1234] = f32::NAN; f[5][999] = f32::INFINITY;
+    let data: Vec<Vec<u32>> = f.iter().map(|x| x.iter().map(|v| v.to_bits()).collect()).collect();
+    let w = tmp("fpartner.wav"); write_wav(&w, nch as u16, 48000, true, &data);
+    let p = tmp("fpartner.upa"); let mut o = EncodeOptions::default(); o.root = RootMode::Downmix; encode_file(&w, &p, &o).unwrap();
+    let h = UpaFile::open(&p).unwrap().hdr; assert_eq!(h.profile, PROFILE_V24);
+    assert!(h.solve.iter().any(|s| s.side == 2), "float partner entry chosen");
+    let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+    let (dec, _) = decode_all(&p, &all); assert_eq!(dec, data, "float partner file bit-exact");
+    for s in &h.solve { let (one, _) = decode_all(&p, &[Sel::Ch(s.channel)]); assert_eq!(one[0], data[s.channel as usize], "selective"); }
+}
+

@@ -8,11 +8,14 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - Root-solved Level 2 channels (SPEC 9.1): with a static downmix root, up to two channels are predicted from the root minus the other channels.
   Full-length #100 (7.2.4 float 192 kHz): default 52.286 -> 47.962 %, max -> 47.785 % (WavPack -hhx6 50.725 %).
 
-- Partner-predicted Level 2 channels (SPEC 9.4): solve entries with side 2 predict an integer channel from one other channel (e.g. L/R
+- Partner-predicted Level 2 channels (SPEC 9.4): solve entries with side 2 predict an integer or float32 channel from one other channel (e.g. L/R
   stems) when a pre-screen says it beats the root. Default preset: leadme128_60s (128 ch) 45.205 -> 42.461 %, t095 (5.1) -6.1 points,
   never larger on the 6-ch gauntlet tracks; decode time unchanged. UPA_NO_PARTNER=1 disables it.
 
 - Two-partner entries (SPEC 9.4): a side 2 entry may name a second partner (gq = 2, root slot R): root predictor input [x_p, x_q].
+- Float32 partner entries (SPEC 9.4): partner entries are valid in float32 files (int24 downmix root); partner samples are mapped to
+  the float solved grid, s = round(v * 2^39). Default preset: #100 (13 ch f32 192 kHz) 47.962 -> 47.426 % (-0.54 pt), first 30 s of uni48
+  (128 ch f32 48 kHz) 51.914 -> 49.577 % (-2.34 pt); decode 1t +2 % / ~+7 %, 8t unchanged; bit-exact, MD5 OK.
 
 ### Fixes
 - Spatial metadata: object series values past the end of the audio (e.g. a final keyframe at t = end) were silently dropped; the last
@@ -23,6 +26,9 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - New ultra preset (`-p ultra`, Level::Ultra, FFI level 3; SPEC 9.5): one ~1 s-segment plan, LMS cascades <= 512 taps, two-partner
   prediction for integer files with >= 64 channels; 3-63 channels compete with the max plans (size <= max). leadme128_60s: max 40.907 % ->
   ultra 40.334 %, encode 2977 -> 79.6 s, RAM 9.70 GB -> 266 MB, decode 1t ~68 -> ~32 s, 8t ~16.3 -> ~4.8 s. 64 ch: 37.932 -> 36.847 %.
+- ultra now also applies to multichannel float32 (same channel-count rules; SPEC 9.5): first 30 s of uni48 (128 ch) max 48.539 ->
+  ultra 47.880 %, encode 373 -> 41 s, RAM 7.75 GB -> 273 MB, decode 1t ~27 -> ~16 s, 8t ~5.7 -> ~2.6 s; #100 (13 ch) ultra = max =
+  424,373,007 B (47.228 %, was 47.785 %).
 - max plans run under a memory budget (UPA_MEM_MB; default 80% of MemAvailable). A plan starts only when its estimated working set fits
   next to the running ones; bytes are unchanged. Plans keep the v2.3.1 thread split, so a machine with enough RAM runs the same schedule.
 

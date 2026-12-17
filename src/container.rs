@@ -55,15 +55,23 @@ pub const SOLVE_FRAC_F32: u32 = 16;
 #[derive(Clone, Copy)]
 pub enum ChRef<'a> { I(&'a [i64]), F(&'a [u32]) }
 /// v2.4: slot-R reference of a two-partner entry (side 2 with a gq value 2): that channel's decoded samples; None for single-partner entries.
+/// v2.4: a partner channel's decoded samples as a solved signal: integer files as is; float32 files on the 2^-(23+SOLVE_FRAC_F32)
+/// grid of 9.1 (s = round(v * 2^39), exact in binary64 for every finite f32 except the rounding itself; non-finite -> 0; clamp +-4e18).
+fn partner_sig(c: Option<ChRef<'_>>, n: usize) -> Vec<i64> {
+    let mut v = match c { Some(ChRef::I(x)) => x[..n.min(x.len())].to_vec(),
+        Some(ChRef::F(x)) => { let sc = (1u64 << (23 + SOLVE_FRAC_F32)) as f64;
+            x[..n.min(x.len())].iter().map(|&b| { let f = f32::from_bits(b); if f.is_finite() { (f as f64 * sc).round().clamp(-4.0e18, 4.0e18) as i64 } else { 0 } }).collect() }
+        None => vec![] }; v.resize(n, 0); v
+}
 pub fn partner_r<'a>(sv: &Solve, n: usize, ch: &dyn Fn(usize) -> Option<ChRef<'a>>) -> Option<Vec<i64>> {
     if sv.side != 2 { return None; } let q = sv.gq.iter().position(|&g| g == 2)?;
-    Some(match ch(q) { Some(ChRef::I(x)) => { let mut v = x[..n.min(x.len())].to_vec(); v.resize(n, 0); v } _ => vec![0; n] })
+    Some(partner_sig(ch(q), n))
 }
 pub fn solve_signal<'a>(sv: &Solve, d: &[i64], ch: &dyn Fn(usize) -> Option<ChRef<'a>>, float: bool) -> Vec<i64> {
     let n = d.len();
     // v2.4 partner entry (side 2): the reference is another Level 2 channel's decoded samples (integer files), gq marks the partner.
     if sv.side == 2 { let p = sv.gq.iter().position(|&g| g == 1).unwrap_or(0);
-        return match ch(p) { Some(ChRef::I(x)) => { let mut v = x[..n.min(x.len())].to_vec(); v.resize(n, 0); v } _ => vec![0; n] }; }
+        return partner_sig(ch(p), n); }
     let c = sv.channel as usize; let mut acc: Vec<f64> = d.iter().map(|&v| if float { v as f64 / 8388608.0 } else { v as f64 }).collect();
     for (k, &g) in sv.gq.iter().enumerate() { if k == c || g == 0 { continue; } let gk = g as f64 / 16777216.0;
         match ch(k) { Some(ChRef::F(x)) => for i in 0..n.min(x.len()) { let v = f32::from_bits(x[i]); let v = if v.is_finite() { v as f64 } else { 0.0 }; acc[i] -= gk * v; },
@@ -131,7 +139,7 @@ impl Header {
         if solve.windows(2).any(|w| w[0].side < 2 && w[1].side == 2) { return err("bad solve order"); }
         for s in &solve { if s.side == 2 { let p = s.gq.iter().position(|&g| g != 0).unwrap_or(0) as u16;
                 let ps: Vec<u16> = s.gq.iter().enumerate().filter(|(_, &g)| g != 0).map(|(k, _)| k as u16).collect(); let _ = p;
-                if format == FMT_F32 || !root_pred || !is_l2(s.channel) || ps.iter().any(|&p| !is_l2(p) || solve.iter().any(|t| t.channel == p)) || solve.iter().filter(|t| t.channel == s.channel).count() != 1 { return err("bad partner entry"); } continue; }
+                if !root_pred || !is_l2(s.channel) || ps.iter().any(|&p| !is_l2(p) || solve.iter().any(|t| t.channel == p)) || solve.iter().filter(|t| t.channel == s.channel).count() != 1 { return err("bad partner entry"); } continue; }
             if !(root_mode == ROOT_DOWNMIX || root_mode == ROOT_DOWNMIX_I24) || !root_pred || !is_l2(s.channel)
             || solve.iter().filter(|t| t.channel == s.channel || (t.side == s.side)).count() != 1 { return err("bad solve entry"); } }
         let seg = frame_size as u64 * frames_per_seg as u64;
@@ -225,10 +233,10 @@ impl EncodeOptions {
             // max: every geometry, full presets, probe + estimate stereo modes fully coded; plans run concurrently
             // R5: max adds a long-segment plan (170.7 ms x 24 = 4 s chains) so the 1-2k-tap LMS stages converge further
             // v2.4 ultra: one short-segment plan for integer multichannel (partners carry the cross-channel gain, no plan search);
-            // stereo / mono / float use the max plans (size == max).
-            Level::Ultra if !float && nch >= ULTRA_MIN_CH => vec![mk(long, ULTRA_PRESETS.to_vec(), 2)],
+            // stereo / mono use the max plans (size == max); multichannel float32 uses the same rules as integer since float partners.
+            Level::Ultra if nch >= ULTRA_MIN_CH => vec![mk(long, ULTRA_PRESETS.to_vec(), 2)],
             // 3..63 channels: the ultra plan competes with the max plans (run as max, no second partner); smallest wins, so size <= max.
-            Level::Ultra if !float && nch > 2 => { let mut v: Vec<EncodeOptions> = Level::Max.plans_for(self, bits, float, nch, bed_pair);
+            Level::Ultra if nch > 2 => { let mut v: Vec<EncodeOptions> = Level::Max.plans_for(self, bits, float, nch, bed_pair);
                 v.push(mk(long, ULTRA_PRESETS.to_vec(), 2)); v }
             Level::Max | Level::Ultra => { let mut v = if float && nch > 2 { vec![mk(short, all.clone(), 2), mk(long, all.clone(), 2)] } else { vec![mk(long, all.clone(), 2), mk(long24, all.clone(), 2), mk(mid, all.clone(), 2), mk(short, all.clone(), 2)] };
                 // R9: mono and multichannel (not stereo) add long / whole-file segment plans: chains adapt further; smallest plan wins.
@@ -334,8 +342,10 @@ fn seg_energy(sg: &Seg, e: &mut [f64]) { match sg { Seg::I(v) => for (c, x) in v
 fn choose_partners(inp: &str, l2: &[bool], total: u64, sr: u32, rw: Option<&[(f64, f64)]>, two: Option<f64>) -> Result<Vec<(usize, usize, Option<usize>)>> {
     let nch = l2.len(); let w = (sr as u64).min(total / 3).max(1); let mut rdr = PcmReader::open(inp)?;
     let mut sig: Vec<Vec<f64>> = vec![vec![]; nch];
-    for k in 0..3u64 { let st = (total.saturating_sub(w)) * (2 * k + 1) / 6; if let Seg::I(v) = rdr.read_seg(st, w as usize, 1)? {
-        for c in 0..nch { let x = &v[c]; for i in 2..x.len() { sig[c].push((x[i] - 2 * x[i - 1] + x[i - 2]) as f64); } } } }
+    for k in 0..3u64 { let st = (total.saturating_sub(w)) * (2 * k + 1) / 6; match rdr.read_seg(st, w as usize, 1)? {
+        Seg::I(v) => for c in 0..nch { let x = &v[c]; for i in 2..x.len() { sig[c].push((x[i] - 2 * x[i - 1] + x[i - 2]) as f64); } },
+        Seg::F(v) => for c in 0..nch { let x: Vec<f64> = v[c].iter().map(|&b| { let f = f32::from_bits(b); if f.is_finite() { f as f64 } else { 0.0 } }).collect();
+            for i in 2..x.len() { sig[c].push(x[i] - 2.0 * x[i - 1] + x[i - 2]); } } } }
     let n = sig.iter().map(|s| s.len()).min().unwrap_or(0);
     let dot = |a: &[f64], b: &[f64]| -> f64 { a[..n].iter().zip(&b[..n]).map(|(x, y)| x * y).sum() };
     let en: Vec<f64> = sig.iter().map(|s| dot(s, s)).collect();
@@ -393,7 +403,6 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     crate::frame::JX_STRIDE.store(if matches!(o.level, Level::Max | Level::Ultra) { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     crate::frame::JX_PAIRS.store(if matches!(o.level, Level::Max | Level::Ultra) { 0xF } else { FAST_JX_PAIRS }, std::sync::atomic::Ordering::Relaxed);
     let mut plans = o.plans(info.bits, info.float, nch, bed_pair);
-    if let Some(k) = std::env::var("UPA_PLAN_ONLY").ok().and_then(|v| v.parse::<usize>().ok()) { if k < plans.len() { plans = vec![plans[k].clone()]; if let Some(e) = crate::frame::env_presets() { plans[0].lms_presets = Some(e); } } } // experiments
     if plans.len() == 1 { let mut st = encode_file_raw(inp, outp, &plans[0])?; st.secs = clock() - t0; return Ok(st); }
     // v2.3.1 round 2: plans run concurrently. The thread budget is split across plans (no oversubscription); the plan workers
     // use par_map over (segment, branch) chains and the root stereo search uses the per-plan budget for its candidate chains.
@@ -462,7 +471,7 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let mut presets = o.presets.clone(); presets.insert(0, ("stereo-root".into(), vec![NONE16])); presets.push(("full".into(), (0..nch as u16).collect()));
     let mut hdr = Header { sample_rate: sr, format, profile: crate::PROFILE_V2, channels: nch as u16, frame_size: fs as u32, frames_per_seg: o.seg_frames,
         total_samples: total, nseg, root_mode, root_a: ra, root_b: rb, solve: solve.clone(), root_pred: o.root_pred && (is_int || root_mode == ROOT_DOWNMIX_I24) && root_mode != ROOT_MONO, branches: branches.clone(), presets, spatial_off: 0, spatial_len: 0 };
-    if is_int && hdr.root_pred && std::env::var_os("UPA_NO_PARTNER").is_none() && nch >= 4 && frame::STATEFUL.load(std::sync::atomic::Ordering::Relaxed) {
+    if (is_int || frame::FLOAT_CHAIN.load(std::sync::atomic::Ordering::Relaxed)) && hdr.root_pred && std::env::var_os("UPA_NO_PARTNER").is_none() && nch >= 4 && frame::STATEFUL.load(std::sync::atomic::Ordering::Relaxed) {
         let excl: Vec<u16> = hdr.solve.iter().map(|s| s.channel).collect();
         let l2: Vec<bool> = (0..nch).map(|c| hdr.branches.iter().any(|b| b.kind == BR_CHANNEL && b.channel as usize == c) && !excl.contains(&(c as u16))).collect();
         let rw: Option<Vec<(f64, f64)>> = if !hdr.root_pred { None } else if root_mode == ROOT_PAIR {
@@ -538,8 +547,9 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
             (RootSig::I(l, r), _) if b == 0 => frame::encode_root_chain_t(l, r, fs, &window, mo, fp, o.stereo_search, true, 1).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &r[a..e])) }).collect(),
             (RootSig::F(l, r), _) if b == 0 => frame::encode_root_float_chain(l, r, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(h_f(H0, &l[a..e]), &r[a..e])) }).collect(),
             (_, Seg::F(v)) => { let c = branches[b].channel as usize; let rt = match (root, rp) { (RootSig::I(l, r), true) => Some([&l[..], &r[..]]), _ => None };
-                let sv = match (root, solve.iter().position(|s| s.channel as usize == c)) { (RootSig::I(l, r), Some(q)) => { let s = &solve[q]; Some(solve_signal(s, if s.side == 0 { l } else { r }, &|k| Some(ChRef::F(&v[k][..])), true)) } _ => None };
-                let (rt, frac) = match &sv { Some(s) => (Some([&s[..], &s[..]]), SOLVE_FRAC_F32), None => (rt, 0) };
+                let sv = match (root, solve.iter().position(|s| s.channel as usize == c)) { (RootSig::I(l, r), Some(q)) => { let s = &solve[q]; let g = |k: usize| Some(ChRef::F(&v[k][..]));
+                    Some((solve_signal(s, if s.side == 0 { l } else { r }, &g, true), partner_r(s, l.len(), &g))) } _ => None };
+                let (rt, frac) = match &sv { Some((s, Some(s2))) => (Some([&s[..], &s2[..]]), SOLVE_FRAC_F32), Some((s, None)) => (Some([&s[..], &s[..]]), SOLVE_FRAC_F32), None => (rt, 0) };
                 frame::encode_float_chain_rf(&v[c], rt, frac, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
             _ => unreachable!() } });
         per.into_iter().flatten().collect::<Vec<_>>() }).collect()
@@ -859,7 +869,8 @@ impl UpaFile {
                         let mut ctx = frame::Ctx::default(); let mut hs = vec![];
                         let mut acc = if flt { Chan::F(Vec::with_capacity(*cnt)) } else { Chan::I(Vec::with_capacity(*cnt)) };
                         for fi in 0..*nfr { let d = &blob[fr[fi].0..fr[fi].0 + fr[fi].1]; let n = (cnt - fi * fs).min(fs); let a = fi * fs; if s.len() < a + n { return err("solve length"); } let sl = &s[a..a + n];
-                            match &mut acc { Chan::F(v) => { let x = frame::decode_float_frame_ctx_rf(d, n, &mut ctx, Some([sl, sl]), SOLVE_FRAC_F32)?; hs.push(h_f(H0, &x)); v.extend(x); }
+                            match &mut acc { Chan::F(v) => { let sr = match &s2 { Some(q) => { if q.len() < a + n { return err("solve length"); } &q[a..a + n] } None => sl };
+                                    let x = frame::decode_float_frame_ctx_rf(d, n, &mut ctx, Some([sl, sr]), SOLVE_FRAC_F32)?; hs.push(h_f(H0, &x)); v.extend(x); }
                                 Chan::I(v) => { let sr = match &s2 { Some(q) => { if q.len() < a + n { return err("solve length"); } &q[a..a + n] } None => sl };
                                     let x = frame::decode_int_frame_ctx(d, n, Some([sl, sr]), &mut ctx)?; hs.push(h_i(H0, &x)); v.extend(x); } } }
                         if fold(&hs) != ent[b].1 { return err(format!("checksum mismatch: segment {} branch {}", si, b)); }

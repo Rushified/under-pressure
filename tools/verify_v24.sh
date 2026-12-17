@@ -25,6 +25,7 @@ cd $V
 $B encode s100.wav s100.upa --level default --spatial s100.spatial.json > /dev/null; $B info s100.upa | head -1
 $B encode /tmp/upa_v231_bench/tracks/t073.wav t073.upa --level max > /dev/null
 $B encode p095.wav p095.upa > /dev/null; UPA_NO_PARTNER=1 $B encode p095.wav p095_np.upa > /dev/null
+$B encode s100.wav s100.upa --level default --spatial s100.spatial.json > /dev/null; UPA_NO_PARTNER=1 $B encode s100.wav s100_np.upa --level default --spatial s100.spatial.json > /dev/null; echo "s100 float partner entries in use: $(cmp -s s100.upa s100_np.upa && echo NO || echo yes) ($(stat -c%s s100_np.upa) -> $(stat -c%s s100.upa) B)"; rm -f s100_np.upa
 echo "p095 partner entries in use: $(cmp -s p095.upa p095_np.upa && echo NO || echo yes) ($(stat -c%s p095_np.upa) -> $(stat -c%s p095.upa) B)"; rm -f p095_np.upa
 $B encode u64.wav u64.upa -p ultra --root pair:0,1 > /dev/null; UPA_PARTNER2=99 $B encode u64.wav u64_np.upa -p ultra --root pair:0,1 > /dev/null; echo "u64 ultra two-partner entries in use: $(cmp -s u64.upa u64_np.upa && echo NO || echo yes) ($(stat -c%s u64_np.upa) -> $(stat -c%s u64.upa) B)"; rm -f u64_np.upa
 echo "== ARM build"; (cd $R && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build --release --target aarch64-unknown-linux-gnu --target-dir $S/tgt-arm 2>&1 | grep -E "^error|Finished")

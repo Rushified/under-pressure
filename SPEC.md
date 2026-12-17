@@ -248,21 +248,29 @@ PCM output is interleaved in 256-sample time tiles (no format effect).
 A stem split into L/R files, a doubled mic or an object and its bus often predict each other much better than the root does. A **partner
 entry** (channel c, side 2, gq) predicts Level 2 channel c from one or two other Level 2 channels: p, the only index with gq[p] = 1, and
 optionally q, the only index with gq[q] = 2 (all other gq values 0, gq[c] = 0; any other value is rejected).
-* **Rules** (decoders must reject otherwise): integer formats only, root_pred = 1, c and p are Level 2 channel branches, p is not the channel
+* **Rules** (decoders must reject otherwise): integer or float32 formats, root_pred = 1, c and p are Level 2 channel branches, p is not the channel
   of any solve entry (depth 1), c appears in one entry only, and every side 2 entry precedes every side 0/1 entry in the table.
 * **Use**: channel c's frames decode as in 9.1 with root predictor input [x_p, x_p] (one partner) or [x_p, x_q] (two partners, slot L = p,
   slot R = q), replacing [L, R] for that channel. Every partner must satisfy the rules above (Level 2, not itself a solve target).
+* **Float32 partners**: the partner signals are the partners' decoded f32 samples mapped onto the float solved-signal grid
+  of 9.1: s = round(v * 2^(23+SOLVE_FRAC_F32)) = round(v * 2^39), computed in binary64, halves away from zero; non-finite samples
+  give 0; results are clamped to +-4e18. A float32 file can only carry partner entries when its root is the int24 downmix root
+  (root_mode 3), since root_pred requires that root for float32.
 * **Decode order**: non-solved channels, then entries in table order (partner entries first; a root-solved channel's signal reads every
   other channel, partner targets included). Selective decode of c also needs its partner branches (and the root when root_pred); unlike 9.1 it does not
   need every channel.
 * Encoder (not normative): on 3 probe windows of 1 s of second-difference signals, E_root = residual energy of c after least squares on
   the two root signals (pair root: the root channels; downmix: the static downmix gains), E_p = |c|^2 (1 - rho_cp^2);
   gain = 0.5 log2(E_root / E_p) bits/sample. Directed pairs with gain >= 0.25 (UPA_PARTNER_MIN) are taken greedily by gain, keeping depth 1.
-  O(N^2) pre-screen over 3 s of samples. On by default for integer files with >= 4 channels and stateful chains; UPA_NO_PARTNER=1 disables it.
+  O(N^2) pre-screen over 3 s of samples. On by default for integer and float32 files with >= 4 channels and stateful chains; UPA_NO_PARTNER=1 disables it.
   Measured (default preset, same build): leadme128_60s (128 ch int24 48 kHz, pair root) 45.205 -> 42.461 % (61 partners), decode 1t 33.2 -> 32.4 s,
   8t 6.66 -> 6.10 s; 6-ch gauntlet tracks t088-t099: t095 53,395,696 -> 46,645,082 B (-6.1 points), t094 63,460,076 -> 63,156,011 B,
   the other ten unchanged (no pair passed the threshold). A threshold of 0 found more wins (t097 -5 %) but also losses (t092 +0.6 %), so 0.25 is kept.
   A correlation-only rule (no root comparison) lost up to +1.9 % (t093) because a partner replaces the root input.
+  Float32 (default preset, same build, partners off -> on): #100 (13 ch f32 192 kHz) 430,967,718 B 47.962 % -> 426,150,072 B
+  47.426 % (-0.54 pt, 2 partner entries), decode 1t 11.12/11.16 -> 11.52/11.25 s, 8t 1.87/1.69 -> 1.84/1.74 s; first 30 s of uni48
+  (128 ch f32 48 kHz) 382,752,728 B 51.914 % -> 365,524,214 B 49.577 % (-2.34 pt, 58 partner entries), decode 1t 7.99/8.08 ->
+  8.76/8.52 s, 8t ~1.7 -> ~1.7-2.0 s. All bit-exact, MD5 OK.
 
 Decoders may decode solved entries out of table order as long as every entry's inputs are decoded first (the reference decoder runs
 dependency waves in parallel: a partner entry waits for its partner, a side 0/1 entry for every entry before it).
@@ -272,11 +280,18 @@ dependency waves in parallel: a partner entry waits for its partner, a side 0/1 
 ~170.7 ms frames x 6 (~1 s segments, so decode stays parallel and skippable), LMS cascades of at most 512 taps (PRESETS7 1-7, 9, 12, 13),
 JX as max, and partner entries with a second partner (9.4) when least squares on (p, q) beats p alone by >= 0.05 bit/sample on the probes
 (UPA_PARTNER2 overrides; the pre-screen reuses the O(N^2) Gram terms of 9.4, a small cost next to coding). Integer files with 3-63 channels
-run that plan next to the max plans (which keep single partners) and keep the smallest file, so size <= max; mono, stereo and float use the
-max plans. Measured (pair root on channels 0/1, 8 threads, MD5 OK):
+run that plan next to the max plans (which keep single partners) and keep the smallest file, so size <= max; mono and stereo use the
+max plans. Since float partners (9.4) exist, multichannel float32 follows the same rules by channel count (>= 64 / 3-63).
+Measured (pair root on channels 0/1, 8 threads, MD5 OK):
 * leadme128_60s (128 ch int24 48 kHz): max 452,395,351 B 40.907 % (2977 s, 9.70 GB) -> ultra 446,066,055 B 40.334 % (-0.57 pt; 79.6 s, 266 MB);
   interleaved decode 1t 68.92/67.09 -> 31.89/32.55 s, 8t 16.13/16.50 -> 4.95/4.61 s.
 * first 64 channels: max 37.932 % (760.9 s, 5.43 GB) -> ultra 36.847 % (-1.08 pt; 35.5 s, 180 MB).
 * single-plan ultra vs max at 32 / 16 channels: 38.326 vs 38.053 %, 37.688 vs 37.427 % (max smaller, hence the 64-channel cutoff);
   6-ch t095 / t097 / t091: 41.877 vs 41.854 %, 36.990 vs 36.877 %, 44.454 vs 43.649 %. With the cutoff these files equal max.
 * single-plan encode time 16 / 32 / 64 / 128 ch: 9.9 / 18.7 / 35.5 / 87.4 s (roughly linear; max 123.7 / 235.7 / 760.9 / 2977 s).
+Float32 (float partners on; MD5 OK):
+* first 30 s of uni48 (128 ch f32 48 kHz, int24 downmix root): max 357,865,136 B 48.539 % (372.7 s, 7.75 GB) -> ultra (single plan)
+  353,011,122 B 47.880 % (-0.66 pt; 41.4 s, 273 MB); decode 1t 27.12/26.83 -> 16.31/16.19 s, 8t 5.82/5.57 -> 2.62/2.51 s.
+* #100 (13 ch f32 192 kHz, 3-63 channels, competing path): max 424,373,007 B 47.228 % (1199.8 s under UPA_MEM_MB=6000, 8.23 GB; the
+  unbudgeted run was OOM-killed at 12.7 GB on the 15 GB box) and ultra 424,373,007 B (725.1 s, 11.5 GB), byte-identical files; both
+  429,372,383 B 47.785 % before float partners (-0.56 pt). Decode 1t ~35.2-35.8 s, 8t ~5.1-5.5 s for both.
