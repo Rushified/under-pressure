@@ -8,7 +8,11 @@ fn parse_sel(s: &str, u: &UpaFile) -> Result<Vec<Sel>> {
         return Ok(pr.1.iter().map(|&c| if c == NONE16 { Sel::Root } else { Sel::Ch(c) }).collect()); }
     for t in s.split(',') { if t == "root" { v.push(Sel::Root); } else if t == "all" { for c in 0..u.hdr.channels { v.push(Sel::Ch(c)); } }
         else if let Some((a, b)) = t.split_once('-') { let a: u16 = a.parse().map_err(|_| UpaError("bad range".into()))?; let b: u16 = b.parse().map_err(|_| UpaError("bad range".into()))?; for c in a..=b { v.push(Sel::Ch(c)); } }
-        else { v.push(Sel::Ch(t.parse().map_err(|_| UpaError(format!("bad channel {}", t)))?)); } }
+        else if let Ok(c) = t.parse::<u16>() { v.push(Sel::Ch(c)); }
+        // v2.4: a bare group / preset name selects its channels (e.g. --channels strings,root)
+        else if let Some(pr) = u.hdr.presets.iter().find(|x| x.0 == t || x.0.strip_prefix("preset:") == Some(t)) {
+            for &c in &pr.1 { let dup = v.iter().any(|x| match x { Sel::Root => c == NONE16, Sel::Ch(a) => *a == c }); if !dup { v.push(if c == NONE16 { Sel::Root } else { Sel::Ch(c) }); } } }
+        else { return Err(UpaError(format!("bad channel or unknown group {:?} (groups: {})", t, u.hdr.presets.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", ")))); } }
     Ok(v)
 }
 fn run() -> Result<()> {
@@ -50,6 +54,7 @@ fn run() -> Result<()> {
             println!("{{\"bytes\":{},\"pcm_bytes\":{},\"pct\":{:.4},\"encode_s\":{:.3},\"samples\":{},\"frame_size\":{},\"header_index_bytes\":{},\"spatial_static_bytes\":{},\"downmix_gain\":{:.6},\"branches\":[{}]}}",
                 st.bytes, st.pcm_bytes, 100.0 * st.bytes as f64 / st.pcm_bytes as f64, st.secs, st.total_samples, st.frame_size, st.overhead_bytes, st.spatial_static_bytes, st.downmix_master_gain, br.join(","));
         }
+        Some("decode") if pos.len() < 2 => { return Err(UpaError("usage: upa decode <in.upa> <out.wav> [--channels root|all|a-b|<group>,...] [--threads n] [--raw]".into())); }
         Some("decode") => {
             let u = UpaFile::open(&pos[0])?; let sel = parse_sel(fl.get("channels").map(|s| s.as_str()).unwrap_or("all"), &u)?; drop(u);
             let st = decode_to_file(&pos[0], &pos[1], &sel, fl.contains_key("raw"), th)?;
