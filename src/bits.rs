@@ -18,7 +18,7 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn get(&mut self, bits: u32) -> Result<u64> {
         if bits == 0 { return Ok(0); }
-        if bits > 32 { let lo = self.get(32)?; let hi = self.get(bits - 32)?; return Ok(lo | (hi << 32)); }
+        if bits > 56 { let lo = self.get(32)?; let hi = self.get(bits - 32)?; return Ok(lo | (hi << 32)); } // v2.4 P3: one refill serves up to 56 bits
         if self.n < bits {
             // v1.2.1 decode speed: bulk refill from one unaligned 8-byte load. Bits above the new count are the exact bytes that
             // follow, so OR-ing them again on the next refill is idempotent; the byte-wise path below keeps the overrun error.

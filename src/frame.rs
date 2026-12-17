@@ -441,7 +441,12 @@ fn residual_w(h: &[i64], x: &[i64], c: &[i32], sh: u32) -> Vec<i64> {
 }
 fn restore_w(h: &[i64], res: &[i64], c: &[i32], sh: u32) -> Vec<i64> {
     let hl = h.len(); let p = c.len(); let mut b = Vec::with_capacity(hl + res.len()); b.extend_from_slice(h);
-    for i in 0..res.len() { let idx = hl + i; let m = p.min(idx); let mut s = 0i64; for j in 0..m { s = s.wrapping_add((c[j] as i64).wrapping_mul(b[idx - 1 - j])); } b.push(res[i].wrapping_add(s >> sh)); }
+    // v2.4 P3: warm-up samples (fewer than p predecessors) use the generic loop; the rest a fixed-length window dot with reversed
+    // coefficients (wrapping sums are order-independent, so the result is identical) that the compiler can unroll.
+    let i0 = p.saturating_sub(hl).min(res.len());
+    for i in 0..i0 { let idx = hl + i; let m = p.min(idx); let mut s = 0i64; for j in 0..m { s = s.wrapping_add((c[j] as i64).wrapping_mul(b[idx - 1 - j])); } b.push(res[i].wrapping_add(s >> sh)); }
+    let cr: Vec<i64> = c.iter().rev().map(|&x| x as i64).collect();
+    for i in i0..res.len() { let idx = hl + i; let w = &b[idx - p..idx]; let s = w.iter().zip(&cr).fold(0i64, |s, (x, k)| s.wrapping_add(k.wrapping_mul(*x))); b.push(res[i].wrapping_add(s >> sh)); }
     b.split_off(hl)
 }
 fn coef_width(co: &[i32]) -> u32 { co.iter().map(|&c| 64 - zz(c as i64).leading_zeros()).max().unwrap_or(0) }

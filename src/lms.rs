@@ -162,11 +162,162 @@ mod neon {
 }
 #[cfg(target_arch = "aarch64")] stage_loop!(run_neon, neon::dot, neon::upd, neon::fus);
 
+
+/// v2.4 P3: register-resident kernels for the short stages (8 / 16 / 32 taps) that dominate default decode. The weights stay in
+/// SIMD registers for the whole run instead of being loaded and stored every sample. Same wrapping i16 / i32 arithmetic as
+/// stage_loop (wrapping i32 sums are order-independent), so every output sample is identical.
+#[cfg(target_arch = "x86_64")]
+mod small {
+    use std::arch::x86_64::*;
+    use super::{sat, sgn, mac_delta};
+    #[inline(always)] unsafe fn hsum256(v: __m256i) -> i32 {
+        let t = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0x4e)); let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xb1)); _mm_cvtsi128_si32(t) }
+    #[inline(always)] unsafe fn hsum128(t: __m128i) -> i32 {
+        let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0x4e)); let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xb1)); _mm_cvtsi128_si32(t) }
+    /// NV = taps / 16 (1 or 2).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn run_avx2_reg<const NV: usize>(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+        let taps = NV * 16; let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap) = (h.as_mut_ptr(), a.as_mut_ptr());
+        let mut wv = [_mm256_setzero_si256(); NV];
+        for j in 0..NV { wv[j] = _mm256_loadu_si256(w.as_ptr().add(16 * j) as *const __m256i); }
+        let dot = |wv: &[__m256i; NV], hq: *const i16| -> i32 { let mut s = _mm256_madd_epi16(wv[0], _mm256_loadu_si256(hq as *const __m256i));
+            for j in 1..NV { s = _mm256_add_epi32(s, _mm256_madd_epi16(wv[j], _mm256_loadu_si256(hq.add(16 * j) as *const __m256i))); } hsum256(s) };
+        let mut acc = dot(&wv, hp);
+        for i in 0..n {
+            let p = (acc >> sh) as i64;
+            let (x, e) = if undo { let e = *inp.get_unchecked(i); (e.wrapping_add(p), e) } else { let x = *inp.get_unchecked(i); (x, x.wrapping_sub(p)) };
+            *out.get_unchecked_mut(i) = if undo { x } else { e };
+            *hp.add(i + taps) = sat(x); *ap.add(i + taps) = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
+            let s = sgn(e);
+            if s != 0 { let vs = _mm256_set1_epi16(s); for j in 0..NV { wv[j] = _mm256_add_epi16(wv[j], _mm256_sign_epi16(_mm256_loadu_si256(ap.add(i + 16 * j) as *const __m256i), vs)); } }
+            if i + 1 < n { acc = dot(&wv, hp.add(i + 1)); }
+            if mu < 0 { let j = i + taps; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; if j >= 8 { *ap.add(j - 8) >>= 1; } }
+        }
+        for j in 0..NV { _mm256_storeu_si256(w.as_mut_ptr().add(16 * j) as *mut __m256i, wv[j]); }
+    }
+    /// 8 taps (SSE2 + SSSE3 sign).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn run_reg8(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+        let taps = 8; let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap) = (h.as_mut_ptr(), a.as_mut_ptr());
+        let mut wv = _mm_loadu_si128(w.as_ptr() as *const __m128i);
+        let mut acc = hsum128(_mm_madd_epi16(wv, _mm_loadu_si128(hp as *const __m128i)));
+        for i in 0..n {
+            let p = (acc >> sh) as i64;
+            let (x, e) = if undo { let e = *inp.get_unchecked(i); (e.wrapping_add(p), e) } else { let x = *inp.get_unchecked(i); (x, x.wrapping_sub(p)) };
+            *out.get_unchecked_mut(i) = if undo { x } else { e };
+            *hp.add(i + taps) = sat(x); *ap.add(i + taps) = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
+            let s = sgn(e);
+            if s != 0 { wv = _mm_add_epi16(wv, _mm_sign_epi16(_mm_loadu_si128(ap.add(i) as *const __m128i), _mm_set1_epi16(s))); }
+            if i + 1 < n { acc = hsum128(_mm_madd_epi16(wv, _mm_loadu_si128(hp.add(i + 1) as *const __m128i))); }
+            if mu < 0 { let j = i + taps; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; if j >= 8 { *ap.add(j - 8) >>= 1; } }
+        }
+        _mm_storeu_si128(w.as_mut_ptr() as *mut __m128i, wv);
+    }
+
+    /// v2.4 P3 decode (undo) kernels: in decode e_i is known up front, so the weight update w += sgn(e_i)·a[i..i+T] and the dot over
+    /// the next window minus its newest lane are off the critical path; only x_i = e_i + (acc >> sh) and the newest product
+    /// w[T-1]·sat(x_i) remain on it. h[i+T] is still 0 when the window is read (h past the carried history is zero-filled and written
+    /// once), so the vector dot covers exactly the older T-1 lanes. Wrapping i32 sums are order-independent: identical output.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn undo_avx2_reg<const NV: usize>(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+        let taps = NV * 16; let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap) = (h.as_mut_ptr(), a.as_mut_ptr());
+        let mut wv = [_mm256_setzero_si256(); NV];
+        for j in 0..NV { wv[j] = _mm256_loadu_si256(w.as_ptr().add(16 * j) as *const __m256i); }
+        let dot = |wv: &[__m256i; NV], hq: *const i16| -> i32 { let mut s = _mm256_madd_epi16(wv[0], _mm256_loadu_si256(hq as *const __m256i));
+            for j in 1..NV { s = _mm256_add_epi32(s, _mm256_madd_epi16(wv[j], _mm256_loadu_si256(hq.add(16 * j) as *const __m256i))); } hsum256(s) };
+        let mut acc = dot(&wv, hp);
+        for i in 0..n {
+            let e = *inp.get_unchecked(i); let s = sgn(e);
+            if s != 0 { let vs = _mm256_set1_epi16(s); for j in 0..NV { wv[j] = _mm256_add_epi16(wv[j], _mm256_sign_epi16(_mm256_loadu_si256(ap.add(i + 16 * j) as *const __m256i), vs)); } }
+            let more = i + 1 < n;
+            let (vpart, wl) = if more { (dot(&wv, hp.add(i + 1)), _mm256_extract_epi16::<15>(wv[NV - 1]) as i16) } else { (0, 0) };
+            let x = e.wrapping_add((acc >> sh) as i64);
+            *out.get_unchecked_mut(i) = x;
+            let hx = sat(x); *hp.add(i + taps) = hx; *ap.add(i + taps) = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
+            if more { acc = vpart.wrapping_add(wl as i32 * hx as i32); }
+            if mu < 0 { let j = i + taps; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; if j >= 8 { *ap.add(j - 8) >>= 1; } }
+        }
+        for j in 0..NV { _mm256_storeu_si256(w.as_mut_ptr().add(16 * j) as *mut __m256i, wv[j]); }
+    }
+
+    /// v2.4 P3 decode kernel v2 (mu >= 0, 16 / 32 taps): the a- and h-windows live in registers and slide by one lane per sample, so
+    /// no load ever overlaps a just-written store (store-forwarding stalls dominated v1). The newest lane is handled in scalar: the
+    /// last weight wl is updated with the newest adapt value pa, and the newest history sample enters the dot as wl·hx. Register
+    /// lanes 0..T-2 carry samples that are at least one iteration old, so the slides are off the critical path. Same wrapping
+    /// arithmetic as stage_loop: identical output.
+    #[inline(always)] unsafe fn slide(lo: __m256i, hi: __m256i) -> __m256i { _mm256_alignr_epi8(_mm256_permute2x128_si256(lo, hi, 0x21), lo, 2) }
+    #[inline(always)] unsafe fn slide_top(v: __m256i, val: i16) -> __m256i { _mm256_insert_epi16::<14>(_mm256_alignr_epi8(_mm256_permute2x128_si256(v, v, 0x81), v, 2), val) }
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn undo2_avx2<const NV: usize>(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+        let taps = NV * 16; let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap) = (h.as_mut_ptr(), a.as_mut_ptr());
+        let mut wv = [_mm256_setzero_si256(); NV]; let mut av = [_mm256_setzero_si256(); NV]; let mut hv = [_mm256_setzero_si256(); NV];
+        for j in 0..NV { wv[j] = _mm256_loadu_si256(w.as_ptr().add(16 * j) as *const __m256i); av[j] = _mm256_loadu_si256(ap.add(16 * j) as *const __m256i);
+            hv[j] = _mm256_loadu_si256(hp.add(1 + 16 * j) as *const __m256i); }
+        let mut acc = { let mut s = _mm256_madd_epi16(wv[0], _mm256_loadu_si256(hp as *const __m256i));
+            for j in 1..NV { s = _mm256_add_epi32(s, _mm256_madd_epi16(wv[j], _mm256_loadu_si256(hp.add(16 * j) as *const __m256i))); } hsum256(s) };
+        let mut wl = w[taps - 1]; let mut pa = *ap.add(taps - 1);
+        for i in 0..n {
+            let e = *inp.get_unchecked(i); let s = sgn(e);
+            if s != 0 { let vs = _mm256_set1_epi16(s); for j in 0..NV { wv[j] = _mm256_add_epi16(wv[j], _mm256_sign_epi16(av[j], vs)); } wl = wl.wrapping_add(pa.wrapping_mul(s)); }
+            let mut d = _mm256_madd_epi16(wv[0], hv[0]); for j in 1..NV { d = _mm256_add_epi32(d, _mm256_madd_epi16(wv[j], hv[j])); }
+            let vpart = hsum256(d);
+            let x = e.wrapping_add((acc >> sh) as i64);
+            *out.get_unchecked_mut(i) = x;
+            let hx = sat(x); let anew = sgn(x) * mu; *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
+            acc = vpart.wrapping_add(wl as i32 * hx as i32);
+            if NV == 1 { av[0] = slide_top(av[0], pa); hv[0] = slide_top(hv[0], hx); }
+            else { av[0] = slide(av[0], av[1]); av[1] = slide_top(av[1], pa); hv[0] = slide(hv[0], hv[1]); hv[1] = slide_top(hv[1], hx); }
+            pa = anew;
+        }
+        for j in 0..NV { _mm256_storeu_si256(w.as_mut_ptr().add(16 * j) as *mut __m256i, wv[j]); } w[taps - 1] = wl;
+    }
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn undo_reg8(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+        let taps = 8; let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap) = (h.as_mut_ptr(), a.as_mut_ptr());
+        let mut wv = _mm_loadu_si128(w.as_ptr() as *const __m128i);
+        let mut acc = hsum128(_mm_madd_epi16(wv, _mm_loadu_si128(hp as *const __m128i)));
+        for i in 0..n {
+            let e = *inp.get_unchecked(i); let s = sgn(e);
+            if s != 0 { wv = _mm_add_epi16(wv, _mm_sign_epi16(_mm_loadu_si128(ap.add(i) as *const __m128i), _mm_set1_epi16(s))); }
+            let more = i + 1 < n;
+            let (vpart, wl) = if more { (hsum128(_mm_madd_epi16(wv, _mm_loadu_si128(hp.add(i + 1) as *const __m128i))), _mm_extract_epi16::<7>(wv) as i16) } else { (0, 0) };
+            let x = e.wrapping_add((acc >> sh) as i64);
+            *out.get_unchecked_mut(i) = x;
+            let hx = sat(x); *hp.add(i + taps) = hx; *ap.add(i + taps) = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
+            if more { acc = vpart.wrapping_add(wl as i32 * hx as i32); }
+            if mu < 0 { let j = i + taps; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; if j >= 8 { *ap.add(j - 8) >>= 1; } }
+        }
+        _mm_storeu_si128(w.as_mut_ptr() as *mut __m128i, wv);
+    }
+}
 /// Dispatch one stage run to the widest exact kernel available.
 fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
     #[cfg(target_arch = "x86_64")] {
         static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) { unsafe { run_avx2(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return; }
+        if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) {
+            static REG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); static UNDO2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *REG.get_or_init(|| std::env::var("UPA_NO_REGLMS").is_err()) { match taps {
+                8 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_reg8(inp, out, sh, mu, w, h, a, avg) }; return; }
+                16 if undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<1>(inp, out, sh, mu, w, h, a) }; return; }
+                32 if undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<2>(inp, out, sh, mu, w, h, a) }; return; }
+                16 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_avx2_reg::<1>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                32 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_avx2_reg::<2>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                8 => { unsafe { small::run_reg8(inp, out, sh, mu, undo, w, h, a, avg) }; return; }
+                16 => { unsafe { small::run_avx2_reg::<1>(inp, out, sh, mu, undo, w, h, a, avg) }; return; }
+                32 => { unsafe { small::run_avx2_reg::<2>(inp, out, sh, mu, undo, w, h, a, avg) }; return; }
+                _ => {} } }
+            unsafe { run_avx2(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return; }
         unsafe { run_sse2(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return;
     }
     #[cfg(target_arch = "aarch64")] { if std::env::var("UPA_NO_NEON").is_err() { unsafe { run_neon(inp, out, taps, sh, mu, undo, w, h, a, avg) }; return; } }
