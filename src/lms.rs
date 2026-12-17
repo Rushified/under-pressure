@@ -252,10 +252,14 @@ mod small {
     /// last weight wl is updated with the newest adapt value pa, and the newest history sample enters the dot as wl·hx. Register
     /// lanes 0..T-2 carry samples that are at least one iteration old, so the slides are off the critical path. Same wrapping
     /// arithmetic as stage_loop: identical output.
+    /// magnitude-adaptive stages: arithmetic halving of lanes 8 and 14 (a[i+T-8], a[i+T-2] of the last register chunk)
+    #[inline(always)] unsafe fn halve_8_14(v: __m256i) -> __m256i {
+        let m = _mm256_setr_epi16(0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, -1, 0);
+        _mm256_or_si256(_mm256_andnot_si256(m, v), _mm256_and_si256(m, _mm256_srai_epi16(v, 1))) }
     #[inline(always)] unsafe fn slide(lo: __m256i, hi: __m256i) -> __m256i { _mm256_alignr_epi8(_mm256_permute2x128_si256(lo, hi, 0x21), lo, 2) }
     #[inline(always)] unsafe fn slide_top(v: __m256i, val: i16) -> __m256i { _mm256_insert_epi16::<14>(_mm256_alignr_epi8(_mm256_permute2x128_si256(v, v, 0x81), v, 2), val) }
     #[target_feature(enable = "avx2")]
-    pub unsafe fn undo2_avx2<const NV: usize>(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+    pub unsafe fn undo2_avx2<const NV: usize>(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
         let taps = NV * 16; let n = inp.len(); if n == 0 { return; }
         let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
         let (hp, ap) = (h.as_mut_ptr(), a.as_mut_ptr());
@@ -272,8 +276,9 @@ mod small {
             let vpart = hsum256(d);
             let x = e.wrapping_add((acc >> sh) as i64);
             *out.get_unchecked_mut(i) = x;
-            let hx = sat(x); let anew = sgn(x) * mu; *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
+            let hx = sat(x); let anew = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) }; *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
             acc = vpart.wrapping_add(wl as i32 * hx as i32);
+            if mu < 0 { let j = i + taps; pa >>= 1; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; *ap.add(j - 8) >>= 1; av[NV - 1] = halve_8_14(av[NV - 1]); }
             if NV == 1 { av[0] = slide_top(av[0], pa); hv[0] = slide_top(hv[0], hx); }
             else { av[0] = slide(av[0], av[1]); av[1] = slide_top(av[1], pa); hv[0] = slide(hv[0], hv[1]); hv[1] = slide_top(hv[1], hx); }
             pa = anew;
@@ -284,7 +289,7 @@ mod small {
     /// v2.4 P3: long-stage decode (mu >= 0, taps % 16 == 0, taps >= 48). Chunks 0..T/16-2 stay in memory (their newest element is at
     /// least 16 samples old, so loads never wait on a pending store); the last chunk uses the sliding-register scheme of undo2_avx2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn undo3_avx2(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+    pub unsafe fn undo3_avx2(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
         let n = inp.len(); if n == 0 { return; }
         let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
         let (hp, ap, wp) = (h.as_mut_ptr(), a.as_mut_ptr(), w.as_mut_ptr());
@@ -304,8 +309,9 @@ mod small {
             let vpart = hsum256(_mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_madd_epi16(wv, hv)));
             let x = e.wrapping_add((acc >> sh) as i64);
             *out.get_unchecked_mut(i) = x;
-            let hx = sat(x); let anew = sgn(x) * mu; *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
+            let hx = sat(x); let anew = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) }; *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
             acc = vpart.wrapping_add(wl as i32 * hx as i32);
+            if mu < 0 { let j = i + taps; pa >>= 1; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; *ap.add(j - 8) >>= 1; av = halve_8_14(av); }
             av = slide_top(av, pa); hv = slide_top(hv, hx); pa = anew;
         }
         _mm256_storeu_si256(wp.add(l) as *mut __m256i, wv); *wp.add(taps - 1) = wl;
@@ -338,10 +344,10 @@ fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, 
         if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) {
             static REG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); static UNDO2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *REG.get_or_init(|| std::env::var("UPA_NO_REGLMS").is_err()) { match taps {
-                k if k >= 48 && k % 16 == 0 && undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo3_avx2(inp, out, taps, sh, mu, w, h, a) }; return; }
+                k if k >= 48 && k % 16 == 0 && undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo3_avx2(inp, out, taps, sh, mu, w, h, a, avg) }; return; }
                 8 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_reg8(inp, out, sh, mu, w, h, a, avg) }; return; }
-                16 if undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<1>(inp, out, sh, mu, w, h, a) }; return; }
-                32 if undo && mu >= 0 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<2>(inp, out, sh, mu, w, h, a) }; return; }
+                16 if undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<1>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                32 if undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<2>(inp, out, sh, mu, w, h, a, avg) }; return; }
                 16 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_avx2_reg::<1>(inp, out, sh, mu, w, h, a, avg) }; return; }
                 32 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_avx2_reg::<2>(inp, out, sh, mu, w, h, a, avg) }; return; }
                 8 => { unsafe { small::run_reg8(inp, out, sh, mu, undo, w, h, a, avg) }; return; }
