@@ -445,9 +445,21 @@ fn restore_w(h: &[i64], res: &[i64], c: &[i32], sh: u32) -> Vec<i64> {
     // coefficients (wrapping sums are order-independent, so the result is identical) that the compiler can unroll.
     let i0 = p.saturating_sub(hl).min(res.len());
     for i in 0..i0 { let idx = hl + i; let m = p.min(idx); let mut s = 0i64; for j in 0..m { s = s.wrapping_add((c[j] as i64).wrapping_mul(b[idx - 1 - j])); } b.push(res[i].wrapping_add(s >> sh)); }
+    if std::env::var_os("UPA_NO_RESTFIX").is_none() {
+        macro_rules! fixed { ($($n:literal)*) => { match p { $($n => { restore_fixed::<$n>(&mut b, hl, &res[i0..], c, sh); return b.split_off(hl); })* _ => {} } } }
+        fixed!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
+    }
     let cr: Vec<i64> = c.iter().rev().map(|&x| x as i64).collect();
     for i in i0..res.len() { let idx = hl + i; let w = &b[idx - p..idx]; let s = w.iter().zip(&cr).fold(0i64, |s, (x, k)| s.wrapping_add(k.wrapping_mul(*x))); b.push(res[i].wrapping_add(s >> sh)); }
     b.split_off(hl)
+}
+/// v2.4 P3 step 4: restore with the order as a compile-time constant (fully unrolled window dot; same wrapping sums, bit-identical).
+#[inline(always)]
+fn restore_fixed<const P: usize>(b: &mut Vec<i64>, hl: usize, res: &[i64], c: &[i32], sh: u32) {
+    let mut cr = [0i64; P]; for j in 0..P { cr[j] = c[P - 1 - j] as i64; }
+    for &r in res { let idx = b.len(); let w: &[i64; P] = b[idx - P..idx].try_into().unwrap(); let mut s = 0i64;
+        for j in 0..P { s = s.wrapping_add(cr[j].wrapping_mul(w[j])); } b.push(r.wrapping_add(s >> sh)); }
+    let _ = hl;
 }
 fn coef_width(co: &[i32]) -> u32 { co.iter().map(|&c| 64 - zz(c as i64).leading_zeros()).max().unwrap_or(0) }
 /// Segment-chain stateful coding (mode 8) on/off; UPA_NO_STATEFUL=1 restores per-frame independent coding.

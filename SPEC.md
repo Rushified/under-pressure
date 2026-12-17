@@ -224,6 +224,8 @@ Level 2 branches would otherwise code again. In 0x05 up to two Level 2 channels 
   Measured (#100 7.2.4 f32 192 kHz, 30 s excerpt): default 48.974 -> 44.805 %, max 48.696 -> 44.570 %; full length default 52.286 -> 47.962 %
   (WavPack -hhx6 50.725 %). A joint two-side solve of the first entry measured only -0.07 points more and was not adopted.
 
+The LPC restore runs a per-order specialised loop (orders 1-32) with the same wrapping i64 sums, so output is unchanged (UPA_NO_RESTFIX=1 = generic loop).
+
 ### 9.4 Partner-predicted Level 2 channels (side 2)
 A stem split into L/R files, a doubled mic or an object and its bus often predict each other much better than the root does. A **partner
 entry** (channel c, side 2, gq) predicts Level 2 channel c from one other Level 2 channel p, the only index with gq[p] != 0 (gq[c] = 0).

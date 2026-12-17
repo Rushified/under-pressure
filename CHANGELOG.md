@@ -27,6 +27,8 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   chunk in registers. Plus a single bit-reader call for adapt raw bits, a packed rANS slot table and a fixed-window LPC restore.
   1-thread decode: full #100 default 18.5 -> 13.2 s; uni48 (128 ch float) default 110.9 -> 76.0 s (P3 step 1 build). UPA_NO_UNDO2=1 /
   UPA_NO_REGLMS=1 switch the new kernels off.
+- LPC restore with the order as a compile-time constant (orders 1-32, fully unrolled): 1-thread decode full #100 default 13.3 -> 12.5 s,
+  leadme128_60s (128 ch int) 33.1 -> 30.5 s; bit-identical. UPA_NO_RESTFIX=1 uses the generic loop.
 
 ### CLI
 - `--channels` accepts group / preset names (e.g. `--channels strings,root`).
