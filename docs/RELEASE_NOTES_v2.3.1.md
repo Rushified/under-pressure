@@ -1,4 +1,4 @@
-# Under Pressure v2.3.1 (draft release notes, not published)
+# Under Pressure v2.3.1
 
 ## Highlights
 - Three encoder presets with distinct roles: **fast** (16-bit specialist, fast decode), **default** (all-rounder), **max** (smallest files, slow encode).
@@ -132,3 +132,10 @@ Floor: **50.725%**
 
 ## Compatibility
 - Decoders of v2.3.1 read profiles 0x01-0x04. Files written with profile 0x04 are not readable by 1.2.1 decoders.
+
+## Downloads and reproduction
+- Prebuilt `upa` CLI: Linux x86_64 and Linux aarch64 (see assets).
+- WebAssembly decoder: `underpressure-wasm-v2.3.1.zip`.
+- Benchmark data: `100_track_full_benchmark_v2.3.1.csv` / `.md`.
+- Reproduction kit: `under-pressure-v2.3.1-reproduce-kit.zip`, or `bench/reproduce/REPRODUCING.md` in the repository.
+- Checksums: `SHA256SUMS`.
