@@ -34,6 +34,25 @@ impl<'a> BitReader<'a> {
         }
         let v = self.acc & ((1u64 << bits) - 1); self.acc >>= bits; self.n -= bits; Ok(v)
     }
+    #[cold] #[inline(never)]
+    fn refill_slow(&mut self, bits: u32) -> Result<()> {
+        while self.n < bits {
+            let b = *self.d.get(self.pos).ok_or_else(|| UpaError("bitstream overrun".into()))?;
+            self.acc |= (b as u64) << self.n; self.n += 8; self.pos += 1;
+        }
+        Ok(())
+    }
+    /// v2.4 P3: fast inline bit read for bits <= 56 (cold byte-wise tail out of line so hot loops inline cleanly).
+    #[inline(always)]
+    pub fn get_le56(&mut self, bits: u32) -> Result<u64> {
+        if self.n < bits {
+            if self.pos + 8 <= self.d.len() {
+                let w = u64::from_le_bytes(unsafe { std::ptr::read_unaligned(self.d.as_ptr().add(self.pos) as *const [u8; 8]) });
+                self.acc |= w << self.n; let take = (63 - self.n) >> 3; self.pos += take as usize; self.n += take << 3;
+            } else { self.refill_slow(bits)?; }
+        }
+        let v = self.acc & ((1u64 << bits) - 1); self.acc >>= bits; self.n -= bits; Ok(v)
+    }
 }
 pub fn put_uv(out: &mut Vec<u8>, mut v: u64) { while v >= 0x80 { out.push((v as u8) | 0x80); v >>= 7; } out.push(v as u8); }
 pub fn get_uv(d: &[u8], pos: &mut usize) -> Result<u64> {

@@ -402,7 +402,7 @@ pub fn encode_file(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     crate::frame::JX_ON.store(nch > 1 && (info.float || info.bits != 24 || matches!(o.level, Level::Max | Level::Ultra)), std::sync::atomic::Ordering::Relaxed);
     crate::frame::JX_STRIDE.store(if matches!(o.level, Level::Max | Level::Ultra) { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     crate::frame::JX_PAIRS.store(if matches!(o.level, Level::Max | Level::Ultra) { 0xF } else { FAST_JX_PAIRS }, std::sync::atomic::Ordering::Relaxed);
-    let mut plans = o.plans(info.bits, info.float, nch, bed_pair);
+    let plans = o.plans(info.bits, info.float, nch, bed_pair);
     if plans.len() == 1 { let mut st = encode_file_raw(inp, outp, &plans[0])?; st.secs = clock() - t0; return Ok(st); }
     // v2.3.1 round 2: plans run concurrently. The thread budget is split across plans (no oversubscription); the plan workers
     // use par_map over (segment, branch) chains and the root stereo search uses the per-plan budget for its candidate chains.

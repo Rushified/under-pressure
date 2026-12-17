@@ -233,7 +233,7 @@ Measured: #100 full length (13 ch f32 192 kHz, 90 s) at 4 threads: 429,372,383 b
 (2.3.1-style schedule: 927 s). t093 with UPA_MEM_MB=4000: 167,554,422 bytes (identical), peak RSS 7.78 GB -> 3.80 GB, 1315 s.
 
 ### 9.3 Decoder implementation notes (not normative)
-The x86 AVX2 decoder undoes LMS stages with register-resident kernels (see CHANGELOG 2.4.0-dev). They use the same wrapping i16 weight
+The x86 AVX2 / AVX-512BW decoder undoes LMS stages with register-resident kernels (including 4-tap scalar-register and AVX-512BW 256/512-tap kernels, see CHANGELOG 2.4.0-dev). They use the same wrapping i16 weight
 and wrapping i32 dot arithmetic as section 5 (wrapping sums are order-independent), so output is identical to the scalar, SSE2, NEON and
 WASM paths; tests/lms_simd.rs and verify_v24.sh check this.
 
@@ -243,6 +243,8 @@ The stateful frame decoder reads the rANS symbols and the adapt raw bits in one 
 renormalisation while 4 bytes remain; values and error conditions for valid streams are unchanged (UPA_NO_FUSE=1 = separate loops).
 
 PCM output is interleaved in 256-sample time tiles (no format effect).
+
+JX cross-FIR restore uses a whole-frame AVX2 loop with precomputed aux sums and register-resident coefficients for orders 8 and 16 (UPA_NO_AVX2=1 = scalar); BitReader keeps its <= 56-bit fast path inline with a cold byte-wise tail.
 
 ### 9.4 Partner-predicted Level 2 channels (side 2)
 A stem split into L/R files, a doubled mic or an object and its bus often predict each other much better than the root does. A **partner
@@ -292,6 +294,9 @@ Measured (pair root on channels 0/1, 8 threads, MD5 OK):
 Float32 (float partners on; MD5 OK):
 * first 30 s of uni48 (128 ch f32 48 kHz, int24 downmix root): max 357,865,136 B 48.539 % (372.7 s, 7.75 GB) -> ultra (single plan)
   353,011,122 B 47.880 % (-0.66 pt; 41.4 s, 273 MB); decode 1t 27.12/26.83 -> 16.31/16.19 s, 8t 5.82/5.57 -> 2.62/2.51 s.
+* full-length uni48 (128 ch f32 48 kHz, 212.55 s, 5,223,715,840 B PCM): default 2,725,135,545 B 52.169 % (encode 174.8 s @8t, 275 MB;
+  decode 60.93 s @1t / 15.52 s @8t; earlier default without float partners 54.512 %); ultra 2,644,118,019 B 50.618 % (encode 296.7 s @8t,
+  276 MB; decode 119.40 s @1t / 16.22 s @8t; WavPack -hhx3 55.539 %, -4.92 pt). Bit-exact, MD5 OK.
 * #100 (13 ch f32 192 kHz, 3-63 channels, competing path): max 424,373,007 B 47.228 % (1199.8 s under UPA_MEM_MB=6000, 8.23 GB; the
   unbudgeted run was OOM-killed at 12.7 GB on the 15 GB box) and ultra 424,373,007 B (725.1 s, 11.5 GB), byte-identical files; both
   429,372,383 B 47.785 % before float partners (-0.56 pt). Decode 1t ~35.2-35.8 s, 8t ~5.1-5.5 s for both.

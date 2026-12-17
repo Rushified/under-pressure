@@ -48,6 +48,13 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - Solved channels (root-solve and partner entries) decode in dependency waves, each wave in parallel over (segment, entry); before,
   one segment's solved entries ran on one thread. leadme128_60s max (one segment, 61 partners) @8t 40.0-46.6 -> 14.5 s; default @8t
   4.3-5.8 -> 3.9-4.5 s; @1t unchanged within noise (62.1/63.6 vs 64.3/65.1 s). Same output.
+- P3 step 8 (decoder-only, bit-identical): 4-tap scalar-register LMS decode kernel (presets 6/7/9 trailing stage, all architectures),
+  AVX-512BW register-resident 256/512-tap (and general 32-multiple) LMS decode kernels (UPA_NO_AVX512=1 disables), whole-frame AVX2 JX
+  restore with precomputed aux sums and register-resident orders 8/16, inline BitReader <= 56-bit fast path (cold EOF tail) fused with
+  direct i64 unzigzag in rANS+adapt decode, single root_to_float_domain_f when both root slots alias, and removal of redundant zero-scan
+  in LMS dispatch. Interleaved A/B (medians, MD5 OK): #100 default @1t 11.14 -> 10.24 s (-8.1 %, vs WavPack -hhx6 11.24 s) / @8t 1.81 ->
+  1.64 s; leadme128_60s default @1t 27.55 -> 20.16 s (-26.8 %) / @8t 3.74 -> 3.61 s; t042 (16-bit) default @1t 0.306 -> 0.259 s (-15.4 %);
+  t073 (24-bit) default @1t 0.420 -> 0.365 s (-13.1 %).
 
 ### CLI
 - Preset lineup: the CLI offers `--level default|max`; `fast` is kept as an alias for default and `-p` as a short form of `--level`

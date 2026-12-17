@@ -593,11 +593,10 @@ fn decode_st(d: &[u8], n: usize, root: Option<[&[i64]; 2]>, ctx: &mut Ctx) -> Re
     let p = byte(d, &mut pos)? as u32; let (r, k) = (p & 15, p >> 4); if r == 0 || r > 12 { return err("bad adapt param"); }
     let a0 = if fl & 4 != 0 { ctx.adapt.ok_or_else(|| UpaError("no adapt state".into()))? } else { let m = get_uv(d, &mut pos)?; if m >= 1 << 40 { return err("bad adapt mean"); } m << 4 };
     let f = if fl & 2 != 0 { ctx.table.clone().ok_or_else(|| UpaError("no table to reuse".into()))? } else { read_table(d, &mut pos)? };
-    let mut us = Vec::with_capacity(n);
-    let afin = if fuse_off() { let mut syms = Vec::with_capacity(n); rans_decode(d, &mut pos, n, &f, &mut syms)?;
-        let mut br = BitReader::new(&d[pos..]); adapt_restore_raw(&syms, r, k, a0, &mut br, &mut us)? } else { rans_adapt_decode(d, &mut pos, n, &f, r, k, a0, &mut us)? };
+    let (mut t, afin) = if fuse_off() { let mut syms = Vec::with_capacity(n); rans_decode(d, &mut pos, n, &f, &mut syms)?;
+        let mut us = Vec::with_capacity(n); let mut br = BitReader::new(&d[pos..]); let af = adapt_restore_raw(&syms, r, k, a0, &mut br, &mut us)?;
+        (us.into_iter().map(unzz).collect(), af) } else { rans_adapt_decode_i64(d, &mut pos, n, &f, r, k, a0)? };
     ctx.table = Some(f); ctx.adapt = Some(afin); ctx.coefs = Some((co.clone(), sh));
-    let mut t: Vec<i64> = us.into_iter().map(unzz).collect();
     if preset > 0 {
         let st = crate::lms::PRESETS7[preset as usize - 1];
         if ctx.lms.as_ref().map_or(true, |l| l.0 != preset) { ctx.lms = Some((preset, st.iter().map(|s| crate::lms::St::new(s.0)).collect())); }
@@ -738,13 +737,20 @@ pub fn decode_float_frame_ctx_rf(d: &[u8], n: usize, ctx: &mut Ctx, root: Option
     if d.len() < 2 { return err("float frame"); }
     let emax = d[1] as u32; if emax == 0 || emax == 255 { return err("float exponent"); }
     let mut pos = 2; let bl = get_uv(d, &mut pos)? as usize; if pos + bl > d.len() || bl == 0 { return err("float body eof"); }
-    let rs = match root { Some(r) => { if r[0].len() != n || r[1].len() != n { return err("root length"); } Some([root_to_float_domain_f(r[0], emax, frac), root_to_float_domain_f(r[1], emax, frac)]) } None => None };
-    let v = decode_int_frame_ctx(&d[pos..pos + bl], n, rs.as_ref().map(|r| [&r[0][..], &r[1][..]]), ctx)?; pos += bl;
+    let (rs0, rs1) = match root {
+        Some(r) => { if r[0].len() != n || r[1].len() != n { return err("root length"); }
+            let a = root_to_float_domain_f(r[0], emax, frac);
+            let b = if r[0].as_ptr() == r[1].as_ptr() { None } else { Some(root_to_float_domain_f(r[1], emax, frac)) };
+            (Some(a), b) }
+        None => (None, None)
+    };
+    let rref = rs0.as_ref().map(|a| [a.as_slice(), rs1.as_ref().unwrap_or(a).as_slice()]);
+    let v = decode_int_frame_ctx(&d[pos..pos + bl], n, rref, ctx)?; pos += bl;
     let mut br = BitReader::new(&d[pos..]); let mut out = Vec::with_capacity(n);
     for &vi in &v {
-        if vi == 0 { let fl = br.get(1)?; out.push(if fl == 1 { br.get(32)? as u32 } else { 0 }); }
+        if vi == 0 { let fl = br.get_le56(1)?; out.push(if fl == 1 { br.get_le56(32)? as u32 } else { 0 }); }
         else { let neg = vi < 0; let i = vi.unsigned_abs(); if i >= 1 << 24 { return err("float int range"); }
-            let lz = 63 - i.leading_zeros(); let dd = 23 - lz; let fr = br.get(dd)?;
+            let lz = 63 - i.leading_zeros(); let dd = 23 - lz; let fr = br.get_le56(dd)?;
             let m = ((i << dd) | fr) as u32; if emax <= dd { return err("float exponent"); }
             out.push(((neg as u32) << 31) | ((emax - dd) << 23) | (m & 0x7fffff)); }
     }
@@ -815,10 +821,119 @@ pub fn residual_jx(h: &[i64], x: &[i64], co: &[i32], sh: u32, xs: &[JxAux]) -> V
     let pl = jx_plan(&b, co, xs); let b32 = if pl.simd.is_some() { to_i32(&b).unwrap() } else { vec![] }; let hl = h.len();
     (0..x.len()).map(|i| x[i].wrapping_sub(jx_sum(&pl, &b, &b32, hl + i, co, i) >> sh)).collect()
 }
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn jx_dot_avx2_in(a: *const i32, c: *const i32, n: usize) -> i64 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256(); let mut j = 0;
+    while j + 4 <= n {
+        let va = _mm256_cvtepi32_epi64(_mm_loadu_si128(a.add(j) as *const __m128i));
+        let vc = _mm256_cvtepi32_epi64(_mm_loadu_si128(c.add(j) as *const __m128i));
+        acc = _mm256_add_epi64(acc, _mm256_mul_epi32(va, vc)); j += 4;
+    }
+    let hi = _mm256_extracti128_si256::<1>(acc); let lo = _mm256_castsi256_si128(acc);
+    let s2 = _mm_add_epi64(lo, hi); let s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
+    let mut s = _mm_cvtsi128_si64(s1);
+    while j < n { s = s.wrapping_add(*a.add(j) as i64 * *c.add(j) as i64); j += 1; } s
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn restore_jx_avx2(b: &mut Vec<i64>, b32: &mut Vec<i32>, res: &[i64], hl: usize, start: usize, cr: &[i32], a32: &[Vec<i32>], als: &[usize], drs: &[Vec<i32>], sh: u32) -> usize {
+    use std::arch::x86_64::*;
+    let n = res.len(); let p = cr.len(); let na = a32.len();
+    let mut aux_s = vec![0i64; n - start];
+    for q in 0..na {
+        let ap = a32[q].as_ptr(); let al = als[q]; let dr = &drs[q]; let k = dr.len(); let dp = dr.as_ptr();
+        if k == 8 {
+            let c0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(dp as *const __m128i));
+            let c1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(dp.add(4) as *const __m128i));
+            for i in start..n { let bp = ap.add(al + i + 1 - 8);
+                let mut acc = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(bp as *const __m128i)), c0);
+                acc = _mm256_add_epi64(acc, _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(bp.add(4) as *const __m128i)), c1));
+                let s2 = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+                let s = _mm_cvtsi128_si64(_mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2)));
+                aux_s[i - start] = aux_s[i - start].wrapping_add(s); }
+        } else if k == 16 {
+            let c0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(dp as *const __m128i));
+            let c1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(dp.add(4) as *const __m128i));
+            let c2 = _mm256_cvtepi32_epi64(_mm_loadu_si128(dp.add(8) as *const __m128i));
+            let c3 = _mm256_cvtepi32_epi64(_mm_loadu_si128(dp.add(12) as *const __m128i));
+            for i in start..n { let bp = ap.add(al + i + 1 - 16);
+                let a0 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(bp as *const __m128i)), c0);
+                let a1 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(bp.add(4) as *const __m128i)), c1);
+                let a2 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(bp.add(8) as *const __m128i)), c2);
+                let a3 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(bp.add(12) as *const __m128i)), c3);
+                let acc = _mm256_add_epi64(_mm256_add_epi64(a0, a1), _mm256_add_epi64(a2, a3));
+                let s2 = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+                let s = _mm_cvtsi128_si64(_mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2)));
+                aux_s[i - start] = aux_s[i - start].wrapping_add(s); }
+        } else {
+            for i in start..n { aux_s[i - start] = aux_s[i - start].wrapping_add(jx_dot_avx2_in(ap.add(al + i + 1 - k), dp, k)); }
+        }
+    }
+    b.resize(hl + n, 0); b32.resize(hl + n, 0);
+    let bp = b.as_mut_ptr(); let b32p = b32.as_mut_ptr(); let cp = cr.as_ptr();
+    let mut done = n;
+    if p == 8 {
+        let c0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(cp as *const __m128i));
+        let c1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(cp.add(4) as *const __m128i));
+        for i in start..n { let idx = hl + i; let q = b32p.add(idx - 8);
+            let a0 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(q as *const __m128i)), c0);
+            let a1 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(q.add(4) as *const __m128i)), c1);
+            let acc = _mm256_add_epi64(a0, a1);
+            let s2 = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+            let own = _mm_cvtsi128_si64(_mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2)));
+            let v = res[i].wrapping_add(own.wrapping_add(*aux_s.get_unchecked(i - start)) >> sh);
+            *bp.add(idx) = v;
+            match i32::try_from(v) { Ok(w) => *b32p.add(idx) = w, Err(_) => { done = i + 1; break; } } }
+    } else if p == 16 {
+        let c0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(cp as *const __m128i));
+        let c1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(cp.add(4) as *const __m128i));
+        let c2 = _mm256_cvtepi32_epi64(_mm_loadu_si128(cp.add(8) as *const __m128i));
+        let c3 = _mm256_cvtepi32_epi64(_mm_loadu_si128(cp.add(12) as *const __m128i));
+        for i in start..n { let idx = hl + i; let q = b32p.add(idx - 16);
+            let a0 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(q as *const __m128i)), c0);
+            let a1 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(q.add(4) as *const __m128i)), c1);
+            let a2 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(q.add(8) as *const __m128i)), c2);
+            let a3 = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128(q.add(12) as *const __m128i)), c3);
+            let acc = _mm256_add_epi64(_mm256_add_epi64(a0, a1), _mm256_add_epi64(a2, a3));
+            let s2 = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+            let own = _mm_cvtsi128_si64(_mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2)));
+            let v = res[i].wrapping_add(own.wrapping_add(*aux_s.get_unchecked(i - start)) >> sh);
+            *bp.add(idx) = v;
+            match i32::try_from(v) { Ok(w) => *b32p.add(idx) = w, Err(_) => { done = i + 1; break; } } }
+    } else {
+        for i in start..n { let idx = hl + i;
+            let own = jx_dot_avx2_in(b32p.add(idx - p), cp, p);
+            let v = res[i].wrapping_add(own.wrapping_add(*aux_s.get_unchecked(i - start)) >> sh);
+            *bp.add(idx) = v;
+            match i32::try_from(v) { Ok(w) => *b32p.add(idx) = w, Err(_) => { done = i + 1; break; } } }
+    }
+    b.truncate(hl + done); b32.truncate(hl + done);
+    done
+}
 pub fn restore_jx(h: &[i64], res: &[i64], co: &[i32], sh: u32, xs: &[JxAux]) -> Vec<i64> {
     let mut b = Vec::with_capacity(h.len() + res.len()); b.extend_from_slice(h); let hl = h.len();
     let mut pl = jx_plan(&b, co, xs); let mut b32 = if pl.simd.is_some() { to_i32(&b).unwrap() } else { vec![] };
-    for i in 0..res.len() { let v = res[i].wrapping_add(jx_sum(&pl, &b, &b32, hl + i, co, i) >> sh); b.push(v);
+    let mut i0 = 0usize;
+    #[cfg(target_arch = "x86_64")] {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if pl.simd.is_some() && *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) {
+            let p = co.len();
+            let start = pl.abs.iter().fold(p.saturating_sub(hl), |m, (_, al, d)| m.max(d.len().saturating_sub(al + 1))).min(res.len());
+            for i in 0..start {
+                let v = res[i].wrapping_add(jx_sum(&pl, &b, &b32, hl + i, co, i) >> sh); b.push(v);
+                if pl.simd.is_some() { match i32::try_from(v) { Ok(w) => b32.push(w), Err(_) => pl.simd = None } }
+            }
+            i0 = start;
+            if let Some((a32, cr, drs)) = &pl.simd { if i0 < res.len() {
+                let als: Vec<usize> = pl.abs.iter().map(|(_, al, _)| *al).collect();
+                i0 = unsafe { restore_jx_avx2(&mut b, &mut b32, res, hl, i0, cr, a32, &als, drs, sh) };
+                if i0 < res.len() { pl.simd = None; }
+            } }
+        }
+    }
+    for i in i0..res.len() { let v = res[i].wrapping_add(jx_sum(&pl, &b, &b32, hl + i, co, i) >> sh); b.push(v);
         if pl.simd.is_some() { match i32::try_from(v) { Ok(w) => b32.push(w), Err(_) => pl.simd = None } } }
     b.split_off(hl)
 }

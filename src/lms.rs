@@ -336,20 +336,172 @@ mod small {
         }
         _mm_storeu_si128(w.as_mut_ptr() as *mut __m128i, wv);
     }
+    /// v2.4 P3: AVX-512BW register-resident decode kernel for 256-tap (NB=7) and 512-tap (NB=15) stages: all weights stay in ZMM/YMM registers.
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+    pub unsafe fn undo3_avx512_reg<const NB: usize>(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+        let taps = (NB + 1) * 32; let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap, wp) = (h.as_mut_ptr(), a.as_mut_ptr(), w.as_mut_ptr());
+        let l = NB * 32;
+        let mut wvz = [_mm512_setzero_si512(); NB];
+        for j in 0..NB { wvz[j] = _mm512_loadu_si512(wp.add(32 * j) as *const _); }
+        let mut wv_lo = _mm256_loadu_si256(wp.add(l) as *const __m256i);
+        let mut wv_hi = _mm256_loadu_si256(wp.add(l + 16) as *const __m256i);
+        let mut av_lo = _mm256_loadu_si256(ap.add(l) as *const __m256i);
+        let mut av_hi = _mm256_loadu_si256(ap.add(l + 16) as *const __m256i);
+        let mut hv_lo = _mm256_loadu_si256(hp.add(1 + l) as *const __m256i);
+        let mut hv_hi = _mm256_loadu_si256(hp.add(1 + l + 16) as *const __m256i);
+        let mut acc = {
+            let mut sz = _mm512_setzero_si512();
+            for j in 0..NB { sz = _mm512_add_epi32(sz, _mm512_madd_epi16(wvz[j], _mm512_loadu_si512(hp.add(32 * j) as *const _))); }
+            let sl = _mm256_add_epi32(_mm256_madd_epi16(wv_lo, _mm256_loadu_si256(hp.add(l) as *const __m256i)),
+                                      _mm256_madd_epi16(wv_hi, _mm256_loadu_si256(hp.add(l + 16) as *const __m256i)));
+            hsum256(_mm256_add_epi32(_mm256_add_epi32(_mm512_castsi512_si256(sz), _mm512_extracti64x4_epi64::<1>(sz)), sl))
+        };
+        let mut wl = *wp.add(taps - 1); let mut pa = *ap.add(taps - 1);
+        for i in 0..n {
+            let e = *inp.get_unchecked(i); let s = sgn(e);
+            let (mut d0, mut d1) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+            if s > 0 {
+                for j in 0..NB {
+                    wvz[j] = _mm512_add_epi16(wvz[j], _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    let m = _mm512_madd_epi16(wvz[j], _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    if j & 1 == 0 { d0 = _mm512_add_epi32(d0, m); } else { d1 = _mm512_add_epi32(d1, m); }
+                }
+                wv_lo = _mm256_add_epi16(wv_lo, av_lo); wv_hi = _mm256_add_epi16(wv_hi, av_hi); wl = wl.wrapping_add(pa);
+            } else if s < 0 {
+                for j in 0..NB {
+                    wvz[j] = _mm512_sub_epi16(wvz[j], _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    let m = _mm512_madd_epi16(wvz[j], _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    if j & 1 == 0 { d0 = _mm512_add_epi32(d0, m); } else { d1 = _mm512_add_epi32(d1, m); }
+                }
+                wv_lo = _mm256_sub_epi16(wv_lo, av_lo); wv_hi = _mm256_sub_epi16(wv_hi, av_hi); wl = wl.wrapping_sub(pa);
+            } else {
+                for j in 0..NB {
+                    let m = _mm512_madd_epi16(wvz[j], _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    if j & 1 == 0 { d0 = _mm512_add_epi32(d0, m); } else { d1 = _mm512_add_epi32(d1, m); }
+                }
+            }
+            let dz = _mm512_add_epi32(d0, d1);
+            let dl = _mm256_add_epi32(_mm256_madd_epi16(wv_lo, hv_lo), _mm256_madd_epi16(wv_hi, hv_hi));
+            let vpart = hsum256(_mm256_add_epi32(_mm256_add_epi32(_mm512_castsi512_si256(dz), _mm512_extracti64x4_epi64::<1>(dz)), dl));
+            let x = e.wrapping_add((acc >> sh) as i64);
+            *out.get_unchecked_mut(i) = x;
+            let hx = sat(x); let anew = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
+            *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
+            acc = vpart.wrapping_add(wl as i32 * hx as i32);
+            if mu < 0 { let j = i + taps; pa >>= 1; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; *ap.add(j - 8) >>= 1; av_hi = halve_8_14(av_hi); }
+            av_lo = slide(av_lo, av_hi); av_hi = slide_top(av_hi, pa);
+            hv_lo = slide(hv_lo, hv_hi); hv_hi = slide_top(hv_hi, hx);
+            pa = anew;
+        }
+        for j in 0..NB { _mm512_storeu_si512(wp.add(32 * j) as *mut _, wvz[j]); }
+        _mm256_storeu_si256(wp.add(l) as *mut __m256i, wv_lo);
+        _mm256_storeu_si256(wp.add(l + 16) as *mut __m256i, wv_hi);
+        *wp.add(taps - 1) = wl;
+    }
+    /// v2.4 P3: AVX-512BW long-stage decode (1024/2048 taps, memory chunks + register last 32 taps).
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+    pub unsafe fn undo3_avx512(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+        let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap, wp) = (h.as_mut_ptr(), a.as_mut_ptr(), w.as_mut_ptr());
+        let nb = taps / 32 - 1; let l = nb * 32;
+        let mut wv_lo = _mm256_loadu_si256(wp.add(l) as *const __m256i);
+        let mut wv_hi = _mm256_loadu_si256(wp.add(l + 16) as *const __m256i);
+        let mut av_lo = _mm256_loadu_si256(ap.add(l) as *const __m256i);
+        let mut av_hi = _mm256_loadu_si256(ap.add(l + 16) as *const __m256i);
+        let mut hv_lo = _mm256_loadu_si256(hp.add(1 + l) as *const __m256i);
+        let mut hv_hi = _mm256_loadu_si256(hp.add(1 + l + 16) as *const __m256i);
+        let mut acc = {
+            let mut sz = _mm512_setzero_si512();
+            for j in 0..nb { sz = _mm512_add_epi32(sz, _mm512_madd_epi16(_mm512_loadu_si512(wp.add(32 * j) as *const _), _mm512_loadu_si512(hp.add(32 * j) as *const _))); }
+            let sl = _mm256_add_epi32(_mm256_madd_epi16(wv_lo, _mm256_loadu_si256(hp.add(l) as *const __m256i)),
+                                      _mm256_madd_epi16(wv_hi, _mm256_loadu_si256(hp.add(l + 16) as *const __m256i)));
+            hsum256(_mm256_add_epi32(_mm256_add_epi32(_mm512_castsi512_si256(sz), _mm512_extracti64x4_epi64::<1>(sz)), sl))
+        };
+        let mut wl = *wp.add(taps - 1); let mut pa = *ap.add(taps - 1);
+        for i in 0..n {
+            let e = *inp.get_unchecked(i); let s = sgn(e);
+            let (mut d0, mut d1) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+            if s > 0 {
+                let mut j = 0; while j < nb { let p = wp.add(32 * j) as *mut _;
+                    let nw = _mm512_add_epi16(_mm512_loadu_si512(p), _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    _mm512_storeu_si512(p, nw);
+                    let m = _mm512_madd_epi16(nw, _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    if j & 1 == 0 { d0 = _mm512_add_epi32(d0, m); } else { d1 = _mm512_add_epi32(d1, m); } j += 1; }
+                wv_lo = _mm256_add_epi16(wv_lo, av_lo); wv_hi = _mm256_add_epi16(wv_hi, av_hi); wl = wl.wrapping_add(pa);
+            } else if s < 0 {
+                let mut j = 0; while j < nb { let p = wp.add(32 * j) as *mut _;
+                    let nw = _mm512_sub_epi16(_mm512_loadu_si512(p), _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    _mm512_storeu_si512(p, nw);
+                    let m = _mm512_madd_epi16(nw, _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    if j & 1 == 0 { d0 = _mm512_add_epi32(d0, m); } else { d1 = _mm512_add_epi32(d1, m); } j += 1; }
+                wv_lo = _mm256_sub_epi16(wv_lo, av_lo); wv_hi = _mm256_sub_epi16(wv_hi, av_hi); wl = wl.wrapping_sub(pa);
+            } else {
+                let mut j = 0; while j < nb {
+                    let m = _mm512_madd_epi16(_mm512_loadu_si512(wp.add(32 * j) as *const _), _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    if j & 1 == 0 { d0 = _mm512_add_epi32(d0, m); } else { d1 = _mm512_add_epi32(d1, m); } j += 1; }
+            }
+            let dz = _mm512_add_epi32(d0, d1);
+            let dl = _mm256_add_epi32(_mm256_madd_epi16(wv_lo, hv_lo), _mm256_madd_epi16(wv_hi, hv_hi));
+            let vpart = hsum256(_mm256_add_epi32(_mm256_add_epi32(_mm512_castsi512_si256(dz), _mm512_extracti64x4_epi64::<1>(dz)), dl));
+            let x = e.wrapping_add((acc >> sh) as i64);
+            *out.get_unchecked_mut(i) = x;
+            let hx = sat(x); let anew = if mu >= 0 { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
+            *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
+            acc = vpart.wrapping_add(wl as i32 * hx as i32);
+            if mu < 0 { let j = i + taps; pa >>= 1; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; *ap.add(j - 8) >>= 1; av_hi = halve_8_14(av_hi); }
+            av_lo = slide(av_lo, av_hi); av_hi = slide_top(av_hi, pa);
+            hv_lo = slide(hv_lo, hv_hi); hv_hi = slide_top(hv_hi, hx);
+            pa = anew;
+        }
+        _mm256_storeu_si256(wp.add(l) as *mut __m256i, wv_lo);
+        _mm256_storeu_si256(wp.add(l + 16) as *mut __m256i, wv_hi);
+        *wp.add(taps - 1) = wl;
+    }
+}
+/// v2.4 P3: 4-tap register-only decode kernel (presets 6/7/9 trailing stage; works on all architectures, bit-identical).
+fn undo_reg4(inp: &[i64], out: &mut [i64], sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16]) {
+    let n = inp.len(); if n == 0 { return; }
+    let (mut w0, mut w1, mut w2, mut w3) = (w[0], w[1], w[2], w[3]);
+    let (mut h0, mut h1, mut h2, mut h3) = (h[0], h[1], h[2], h[3]);
+    let (mut a0, mut a1, mut a2, mut a3) = (a[0], a[1], a[2], a[3]);
+    let mut acc = (w0 as i32 * h0 as i32).wrapping_add(w1 as i32 * h1 as i32)
+        .wrapping_add(w2 as i32 * h2 as i32).wrapping_add(w3 as i32 * h3 as i32);
+    for i in 0..n {
+        let e = inp[i]; let x = e.wrapping_add((acc >> sh) as i64); out[i] = x;
+        let s = sgn(e);
+        if s > 0 { w0 = w0.wrapping_add(a0); w1 = w1.wrapping_add(a1); w2 = w2.wrapping_add(a2); w3 = w3.wrapping_add(a3); }
+        else if s < 0 { w0 = w0.wrapping_sub(a0); w1 = w1.wrapping_sub(a1); w2 = w2.wrapping_sub(a2); w3 = w3.wrapping_sub(a3); }
+        let hx = sat(x); let anew = sgn(x) * mu;
+        h0 = h1; h1 = h2; h2 = h3; h3 = hx; a0 = a1; a1 = a2; a2 = a3; a3 = anew;
+        acc = (w0 as i32 * h0 as i32).wrapping_add(w1 as i32 * h1 as i32)
+            .wrapping_add(w2 as i32 * h2 as i32).wrapping_add(w3 as i32 * h3 as i32);
+    }
+    w[0] = w0; w[1] = w1; w[2] = w2; w[3] = w3;
+    h[n] = h0; h[n + 1] = h1; h[n + 2] = h2; h[n + 3] = h3;
+    a[n] = a0; a[n + 1] = a1; a[n + 2] = a2; a[n + 3] = a3;
 }
 /// Dispatch one stage run to the widest exact kernel available.
 fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+    if taps == 4 && undo && mu >= 0 { undo_reg4(inp, out, sh, mu, w, h, a); return; }
     #[cfg(target_arch = "x86_64")] {
         static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static AVX512: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *AVX2.get_or_init(|| std::env::var("UPA_NO_AVX2").is_err() && is_x86_feature_detected!("avx2")) {
             static REG: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); static UNDO2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_512 = *AVX512.get_or_init(|| std::env::var("UPA_NO_AVX512").is_err() && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl"));
             if *REG.get_or_init(|| std::env::var("UPA_NO_REGLMS").is_err()) { match taps {
-                k if k >= 48 && k % 16 == 0 && undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo3_avx2(inp, out, taps, sh, mu, w, h, a, avg) }; return; }
-                8 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_reg8(inp, out, sh, mu, w, h, a, avg) }; return; }
-                16 if undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<1>(inp, out, sh, mu, w, h, a, avg) }; return; }
-                32 if undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo2_avx2::<2>(inp, out, sh, mu, w, h, a, avg) }; return; }
-                16 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_avx2_reg::<1>(inp, out, sh, mu, w, h, a, avg) }; return; }
-                32 if undo && h[taps..].iter().all(|&v| v == 0) => { unsafe { small::undo_avx2_reg::<2>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                256 if undo && use_512 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) => { unsafe { small::undo3_avx512_reg::<7>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                512 if undo && use_512 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) => { unsafe { small::undo3_avx512_reg::<15>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                k if k >= 64 && k % 32 == 0 && undo && use_512 && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) => { unsafe { small::undo3_avx512(inp, out, taps, sh, mu, w, h, a, avg) }; return; }
+                k if k >= 48 && k % 16 == 0 && undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) => { unsafe { small::undo3_avx2(inp, out, taps, sh, mu, w, h, a, avg) }; return; }
+                8 if undo => { unsafe { small::undo_reg8(inp, out, sh, mu, w, h, a, avg) }; return; }
+                16 if undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) => { unsafe { small::undo2_avx2::<1>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                32 if undo && *UNDO2.get_or_init(|| std::env::var_os("UPA_NO_UNDO2").is_none()) => { unsafe { small::undo2_avx2::<2>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                16 if undo => { unsafe { small::undo_avx2_reg::<1>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                32 if undo => { unsafe { small::undo_avx2_reg::<2>(inp, out, sh, mu, w, h, a, avg) }; return; }
                 8 => { unsafe { small::run_reg8(inp, out, sh, mu, undo, w, h, a, avg) }; return; }
                 16 => { unsafe { small::run_avx2_reg::<1>(inp, out, sh, mu, undo, w, h, a, avg) }; return; }
                 32 => { unsafe { small::run_avx2_reg::<2>(inp, out, sh, mu, undo, w, h, a, avg) }; return; }
