@@ -9,7 +9,7 @@ unsafe fn cs<'a>(p: *const c_char) -> Option<&'a str> { if p.is_null() { None } 
 pub struct UpaReader { file: Option<String>, inner: UpaFile, scratch: Vec<u8> }
 
 fn root_arg(a: i32, b: i32) -> RootMode { if a >= 0 && b >= 0 { RootMode::Pair(a.min(u16::MAX as i32) as u16, b.min(u16::MAX as i32) as u16) } else if a == -2 || b == -2 { RootMode::Downmix } else { RootMode::Auto } }
-#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"1.2.1\0".as_ptr() as *const c_char }
+#[no_mangle] pub extern "C" fn upa_version() -> *const c_char { b"2.3.1\0".as_ptr() as *const c_char }
 #[no_mangle] pub extern "C" fn upa_last_error() -> *const c_char { LAST.with(|l| l.borrow().as_ptr()) }
 /// root_a/root_b: both >= 0 = that pair of master channels is the root; -1 = auto (stereo input -> pair 0,1, mono/multichannel -> downmix);
 /// -2 = force the stereo downmix root.
