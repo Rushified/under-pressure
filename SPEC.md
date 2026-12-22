@@ -319,3 +319,15 @@ Inside the existing static spatial JSON blob (profile 0x04 / 0x05; decoders igno
   ITU-R BS.2076 / BS.2088 `chna` + `axml` (audioContent / audioObject / audioChannelFormat names and typeDefinition), and stores the raw chunks.
   A full-channel WAV decode writes `bext` before `fmt ` and `chna` / `axml` after `data`, byte-identical to the input chunks (RIFF below 4 GiB,
   BW64 with ds64 above). CLI: `upa encode --channel ch:name[:role[:group]]` adds or overrides descriptors; `upa info` lists them.
+* ADM position/gain keyframes: when an ADM `axml` chunk contains `audioChannelFormat` elements with two or more
+  `audioBlockFormat` blocks carrying `<position>` (spherical `azimuth`/`elevation`/`distance` or Cartesian `X`/`Y`/`Z`)
+  and optional `<gain>` (linear or `dB`) at `rtime` timecodes (decimal or fractional `S` notation), and the spatial JSON
+  does not already define `"objects"`, the encoder resamples those trajectories onto a uniform metadata frame rate
+  (10 / 20 / 50 Hz) and stores them as Level 3 `objects` series (`azimuth_deg`, `elevation_deg`, `distance`, `gain_linear`)
+  so time-varying object pan prediction and spatial-branch extraction work out of the box.
+* `"upa_manifest"`: optional array of `{"file": str, "channels": [u16, ...], "frames": u64, "role": str, "group": str}`
+  entries recording multi-file stem folders and derived renders packed into one `.upa` archive.
+  CLI: `upa encode --manifest <manifest.json> <out.upa>` and/or `--render <name>:<wav>` assembles stems (zero-padding
+  shorter stems to the longest) and derived renders (under `Renders/<name>` group presets) into one archive;
+  `upa decode <in.upa> --manifest-out <dir>` extracts every stem and render back to its individual WAV at its exact
+  original frame count (rejecting absolute or `..` paths); `upa info` summarizes manifest entries.

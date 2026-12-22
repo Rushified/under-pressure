@@ -500,6 +500,8 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     }
     descs.sort_by_key(|d| d.channel);
     let merged_sj = crate::adm::merge_into_spatial_json(orig_sj.as_deref(), &descs, &adm_chunks)?;
+    let adm_kfs = crate::adm::parse_adm_keyframes(&adm_chunks, nch as u16);
+    let merged_sj = crate::adm::merge_adm_keyframes_into_spatial_json(merged_sj.as_deref(), &adm_kfs, &descs, total as f64 / sr as f64)?;
     let sp = match &merged_sj { Some(s) => Some(SpatialModel::build(s, nch)?), None => None };
     let is_int = format != FMT_F32;
     let mono_root = nch == 1 && o.root == RootMode::Auto;

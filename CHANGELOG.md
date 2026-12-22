@@ -18,6 +18,10 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   the float solved grid, s = round(v * 2^39). Default preset: #100 (13 ch f32 192 kHz) 47.962 -> 47.426 % (-0.54 pt), first 30 s of uni48
   (128 ch f32 48 kHz) 51.914 -> 49.577 % (-2.34 pt); decode 1t +2 % / ~+7 %, 8t unchanged; bit-exact, MD5 OK.
 
+### Metadata, ADM BWF, & Stems/Renders (SPEC 9.6)
+- ADM BWF `audioBlockFormat` position/gain keyframes (`rtime` decimal or fractional `S`, spherical or Cartesian `X/Y/Z`, linear or `dB` gain) are automatically extracted from `axml` and stored as Level 3 spatial `objects` series (10/20/50 Hz) when `"objects"` is not already supplied.
+- Multi-file stem folders and derived renders: `upa encode --manifest <manifest.json> <out.upa>`, `--render <name>:<wav>`, and `upa decode <in.upa> --manifest-out <dir>` pack heterogeneous-length 16/24-bit and float32 stems + derived renders into one `.upa` (with `upa_manifest` metadata and `Renders/<name>` group presets) and extract every WAV bit-exact at its original frame count; `upa info` displays manifest summaries.
+
 ### Fixes
 - Spatial metadata: object series values past the end of the audio (e.g. a final keyframe at t = end) were silently dropped; the last
   segment's leaf now carries them (SPEC 6). Files that round-tripped before decode identically.

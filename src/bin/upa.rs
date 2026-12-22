@@ -4,8 +4,8 @@ use underpressure::wav::{PcmReader, Seg};
 fn main() { if let Err(e) = run() { eprintln!("error: {}", e); std::process::exit(1); } }
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut pos = vec![]; let mut fl: HashMap<String, String> = HashMap::new(); let mut ch_specs: Vec<String> = vec![]; let mut i = 1;
-    while i < args.len() { let a = &args[i]; let a = if a == "-p" { "--level" } else { a.as_str() }; if let Some(k) = a.strip_prefix("--") { if matches!(k, "raw" | "no-root-pred" | "spatial-out" | "adm") { fl.insert(k.into(), "1".into()); } else if k == "channel" { ch_specs.push(args.get(i + 1).cloned().unwrap_or_default()); i += 1; } else { fl.insert(k.into(), args.get(i + 1).cloned().unwrap_or_default()); i += 1; } } else { pos.push(a); } i += 1; }
+    let mut pos = vec![]; let mut fl: HashMap<String, String> = HashMap::new(); let mut ch_specs: Vec<String> = vec![]; let mut renders: Vec<(String, String)> = vec![]; let mut i = 1;
+    while i < args.len() { let a = &args[i]; let a = if a == "-p" { "--level" } else { a.as_str() }; if let Some(k) = a.strip_prefix("--") { if matches!(k, "raw" | "no-root-pred" | "spatial-out" | "adm") { fl.insert(k.into(), "1".into()); } else if k == "channel" { ch_specs.push(args.get(i + 1).cloned().unwrap_or_default()); i += 1; } else if k == "render" { let rv = args.get(i + 1).cloned().unwrap_or_default(); if let Some((rn, rp)) = rv.split_once(':') { renders.push((rn.into(), rp.into())); } else { renders.push(("Render".into(), rv)); } i += 1; } else { fl.insert(k.into(), args.get(i + 1).cloned().unwrap_or_default()); i += 1; } } else { pos.push(a); } i += 1; }
     let th: usize = fl.get("threads").and_then(|t| t.parse().ok()).unwrap_or_else(par::threads_default);
     match args.get(0).map(|s| s.as_str()) {
         Some("encode") => {
@@ -36,7 +36,42 @@ fn run() -> Result<()> {
             if let Some(v) = fl.get("max-seconds") { o.max_seconds = v.parse().ok(); }
             if let Some(v) = fl.get("preset") { for p in v.split(';') { if let Some((n, l)) = p.split_once('=') { let mut cs = vec![];
                 for t in l.split(',') { if let Some((a, b)) = t.split_once('-') { for c in a.parse::<u16>().unwrap()..=b.parse::<u16>().unwrap() { cs.push(c); } } else { cs.push(t.parse().unwrap()); } } o.presets.push((n.into(), cs)); } } }
-            let st = encode_file(&pos[0], &pos[1], &o)?;
+            let (inp_wav, out_upa, tmp_files): (String, String, Vec<String>) = if fl.contains_key("manifest") || !renders.is_empty() {
+                let (base_w, out_u) = if fl.contains_key("manifest") {
+                    if pos.is_empty() { return Err(UpaError("usage: upa encode --manifest <manifest.json> <out.upa> [...]".into())); }
+                    (None, pos[0].to_string())
+                } else {
+                    if pos.len() < 2 { return Err(UpaError("usage: upa encode <in.wav> <out.upa> --render <name>:<wav> [...]".into())); }
+                    (Some(pos[0]), pos[1].to_string())
+                };
+                let tmp_w = format!("{}.manifest_tmp.wav", out_u);
+                let tmp_sj = format!("{}.manifest_tmp.spatial.json", out_u);
+                let (mdescs, mj) = underpressure::adm::assemble_manifest_wav(fl.get("manifest").map(|s| s.as_str()), base_w, &renders, &tmp_w)?;
+                let mut combined = mdescs;
+                for d in o.descriptors.drain(..) {
+                    if let Some(p) = combined.iter().position(|x| x.channel == d.channel) { combined[p] = d; } else { combined.push(d); }
+                }
+                o.descriptors = combined;
+                if let Some(orig_sp) = &o.spatial_json {
+                    let orig_txt = std::fs::read_to_string(orig_sp)?;
+                    let mut r1 = underpressure::json::parse(&orig_txt)?;
+                    let r2 = underpressure::json::parse(&mj)?;
+                    if let (underpressure::json::J::Obj(ref mut k1), underpressure::json::J::Obj(k2)) = (&mut r1, r2) {
+                        for kv in k2 { k1.retain(|(k, _)| k != &kv.0); k1.push(kv); }
+                    }
+                    let mut out_j = String::new(); underpressure::json::write(&r1, &mut out_j);
+                    std::fs::write(&tmp_sj, &out_j)?;
+                } else {
+                    std::fs::write(&tmp_sj, &mj)?;
+                }
+                o.spatial_json = Some(tmp_sj.clone());
+                (tmp_w.clone(), out_u, vec![tmp_w, tmp_sj])
+            } else {
+                (pos[0].to_string(), pos[1].to_string(), vec![])
+            };
+            let st_res = encode_file(&inp_wav, &out_upa, &o);
+            for tf in &tmp_files { let _ = std::fs::remove_file(tf); }
+            let st = st_res?;
             if underpressure::frame::stats_on() { use std::sync::atomic::Ordering::Relaxed; use underpressure::frame::*;
                 let n = ST_N.load(Relaxed) as f64; eprintln!("STATS samples={} bucket_ideal_bytes={:.0} geometric_ideal_bytes={:.0} coded_bytes={} bucket_bps={:.4} geo_bps={:.4} coded_bps={:.4}",
                     n, ST_BUCKET.load(Relaxed) as f64 / 8000.0, ST_GEO.load(Relaxed) as f64 / 8000.0, st.bytes, ST_BUCKET.load(Relaxed) as f64 / 1000.0 / n, ST_GEO.load(Relaxed) as f64 / 1000.0 / n, st.bytes as f64 * 8.0 / n); }
@@ -44,7 +79,12 @@ fn run() -> Result<()> {
             println!("{{\"bytes\":{},\"pcm_bytes\":{},\"pct\":{:.4},\"encode_s\":{:.3},\"samples\":{},\"frame_size\":{},\"header_index_bytes\":{},\"spatial_static_bytes\":{},\"downmix_gain\":{:.6},\"branches\":[{}]}}",
                 st.bytes, st.pcm_bytes, 100.0 * st.bytes as f64 / st.pcm_bytes as f64, st.secs, st.total_samples, st.frame_size, st.overhead_bytes, st.spatial_static_bytes, st.downmix_master_gain, br.join(","));
         }
-        Some("decode") if pos.len() < 2 => { return Err(UpaError("usage: upa decode <in.upa> <out.wav> [--channels root|all|a-b|<group>,...] [--threads n] [--raw]".into())); }
+        Some("decode") if pos.is_empty() || (pos.len() < 2 && !fl.contains_key("manifest-out")) => { return Err(UpaError("usage: upa decode <in.upa> <out.wav> [--channels root|all|a-b|<group>,...] [--threads n] [--raw] | upa decode <in.upa> --manifest-out <dir>".into())); }
+        Some("decode") if fl.contains_key("manifest-out") => {
+            let files = underpressure::adm::extract_manifest_wavs(&pos[0], &fl["manifest-out"], th)?;
+            let arr: Vec<String> = files.iter().map(|(p, c, f)| format!("{{\"file\":\"{}\",\"channels\":{},\"frames\":{}}}", p.replace('\\', "\\\\").replace('"', "\\\""), c, f)).collect();
+            println!("{{\"extracted\":[{}]}}", arr.join(","));
+        }
         Some("decode") => {
             let mut u = UpaFile::open(&pos[0])?;
             let q = fl.get("channels").or_else(|| fl.get("group")).map(|s| s.as_str()).unwrap_or("all");
@@ -74,7 +114,7 @@ fn run() -> Result<()> {
                 mism == 0, mism, compared, sp_ok, st.bytes_read + hb, hb, flen, 100.0 * (st.bytes_read + hb) as f64 / flen as f64, st.reads, st.secs - cmp_s);
         }
         Some("info") => {
-            let mut u = UpaFile::open(&pos[0])?; let descs = u.channel_descriptors().unwrap_or_default(); let adm = u.adm_chunks().unwrap_or_default(); let h = &u.hdr;
+            let mut u = UpaFile::open(&pos[0])?; let descs = u.channel_descriptors().unwrap_or_default(); let adm = u.adm_chunks().unwrap_or_default(); let mf = u.spatial_static_json().ok().flatten().map(|s| underpressure::adm::extract_manifest(&s)).unwrap_or_default(); let h = &u.hdr;
             println!("UPA1 sr={} fmt={} ch={} frame={} seg_frames={} samples={} segments={} root_mode={} root_pred={} branches={} file={} bytes",
                 h.sample_rate, h.format, h.channels, h.frame_size, h.frames_per_seg, h.total_samples, h.nseg, h.root_mode, h.root_pred, h.branches.len(), u.file_len);
             let mut tot = vec![0u64; h.branches.len()]; for (_, e) in &u.index { for (b, x) in e.iter().enumerate() { tot[b] += x.0 as u64; } }
@@ -88,6 +128,9 @@ fn run() -> Result<()> {
             }
             if !adm.is_empty() {
                 println!("  adm: bext={} B, chna={} B, axml={} B", adm.bext.as_ref().map_or(0, |v| v.len()), adm.chna.as_ref().map_or(0, |v| v.len()), adm.axml.as_ref().map_or(0, |v| v.len()));
+            }
+            if !mf.is_empty() {
+                println!("  manifest: {} entries ({})", mf.len(), mf.iter().map(|e| format!("{}:{}ch@{}f[{}]", e.file, e.channels.len(), e.frames, e.role)).collect::<Vec<_>>().join(", "));
             }
             for (n, l) in &h.presets { println!("  preset {} = {:?}", n, l); }
         }
