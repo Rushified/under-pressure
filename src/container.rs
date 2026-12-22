@@ -46,7 +46,7 @@ pub struct Header {
 }
 /// v2.4 root-solved channel: 'channel' is predicted from root side 'side' (0 = L, 1 = R) minus the other channels, with Q24 gains 'gq' (one per channel).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Solve { pub channel: u16, pub side: u8, pub gq: Vec<i32> }
+pub struct Solve { pub channel: u16, pub side: u8, pub a_q: i32, pub b_q: i32, pub gq: Vec<i32> }
 /// Fractional bits of a float file's solved signal relative to the int24 root grid.
 pub const SOLVE_FRAC_F32: u32 = 16;
 /// v2.4: the solved predictor of channel sv.channel for one segment span: (root_side * 2^-E - sum_{k != c} gq_k 2^-24 x_k) / (gq_c 2^-24),
@@ -67,12 +67,20 @@ pub fn partner_r<'a>(sv: &Solve, n: usize, ch: &dyn Fn(usize) -> Option<ChRef<'a
     if sv.side != 2 { return None; } let q = sv.gq.iter().position(|&g| g == 2)?;
     Some(partner_sig(ch(q), n))
 }
-pub fn solve_signal<'a>(sv: &Solve, d: &[i64], ch: &dyn Fn(usize) -> Option<ChRef<'a>>, float: bool) -> Vec<i64> {
-    let n = d.len();
+pub fn solve_signal<'a>(sv: &Solve, dl: &[i64], dr: &[i64], ch: &dyn Fn(usize) -> Option<ChRef<'a>>, float: bool) -> Vec<i64> {
+    let n = dl.len();
     // v2.4 partner entry (side 2): the reference is another Level 2 channel's decoded samples (integer files), gq marks the partner.
     if sv.side == 2 { let p = sv.gq.iter().position(|&g| g == 1).unwrap_or(0);
         return partner_sig(ch(p), n); }
-    let c = sv.channel as usize; let mut acc: Vec<f64> = d.iter().map(|&v| if float { v as f64 / 8388608.0 } else { v as f64 }).collect();
+    let c = sv.channel as usize;
+    let mut acc: Vec<f64> = if sv.side == 3 {
+        let af = sv.a_q as f64 / 16777216.0; let bf = sv.b_q as f64 / 16777216.0;
+        if float { dl.iter().zip(dr).map(|(&l, &r)| (af * (l as f64) + bf * (r as f64)) / 8388608.0).collect() }
+        else { dl.iter().zip(dr).map(|(&l, &r)| af * (l as f64) + bf * (r as f64)).collect() }
+    } else {
+        let d = if sv.side == 0 { dl } else { dr };
+        d.iter().map(|&v| if float { v as f64 / 8388608.0 } else { v as f64 }).collect()
+    };
     for (k, &g) in sv.gq.iter().enumerate() { if k == c || g == 0 { continue; } let gk = g as f64 / 16777216.0;
         match ch(k) { Some(ChRef::F(x)) => for i in 0..n.min(x.len()) { let v = f32::from_bits(x[i]); let v = if v.is_finite() { v as f64 } else { 0.0 }; acc[i] -= gk * v; },
             Some(ChRef::I(x)) => for i in 0..n.min(x.len()) { acc[i] -= gk * x[i] as f64; }, None => {} } }
@@ -105,7 +113,7 @@ impl Header {
         b.extend((self.presets.len() as u16).to_le_bytes());
         for (n, l) in &self.presets { put_str(&mut b, n); b.extend((l.len() as u16).to_le_bytes()); for c in l { b.extend(c.to_le_bytes()); } }
         b.extend(self.spatial_off.to_le_bytes()); b.extend(self.spatial_len.to_le_bytes());
-        if self.profile >= crate::PROFILE_V24 { b.extend((self.solve.len() as u16).to_le_bytes()); for s in &self.solve { b.extend(s.channel.to_le_bytes()); b.push(s.side); for g in &s.gq { b.extend(g.to_le_bytes()); } } }
+        if self.profile >= crate::PROFILE_V24 { b.extend((self.solve.len() as u16).to_le_bytes()); for s in &self.solve { b.extend(s.channel.to_le_bytes()); b.push(s.side); if s.side == 3 { b.extend(s.a_q.to_le_bytes()); b.extend(s.b_q.to_le_bytes()); } for g in &s.gq { b.extend(g.to_le_bytes()); } } }
         let hl = b.len() as u32; b[8..12].copy_from_slice(&hl.to_le_bytes()); b
     }
     pub fn from_bytes(b: &[u8]) -> Result<Header> {
@@ -123,8 +131,11 @@ impl Header {
         let spatial_off = r.u64()?; let spatial_len = r.u64()?;
         let mut solve = Vec::new();
         if profile >= crate::PROFILE_V24 { let ns = r.u16()? as usize; if ns > channels as usize { return err("solve table"); }
-            for _ in 0..ns { let channel = r.u16()?; let side = r.u8()?; let mut gq = Vec::with_capacity(channels as usize); for _ in 0..channels { gq.push(r.u32()? as i32); }
-                if channel >= channels || side > 2 || (side < 2 && gq[channel as usize] == 0) || (side == 2 && (gq.iter().filter(|&&g| g == 1).count() != 1 || gq.iter().filter(|&&g| g == 2).count() > 1 || gq.iter().any(|&g| g != 0 && g != 1 && g != 2) || gq[channel as usize] != 0)) { return err("bad solve entry"); } solve.push(Solve { channel, side, gq }); } }
+            for _ in 0..ns { let channel = r.u16()?; let side = r.u8()?;
+                let (a_q, b_q) = if side == 3 { (r.u32()? as i32, r.u32()? as i32) } else { (0, 0) };
+                let mut gq = Vec::with_capacity(channels as usize); for _ in 0..channels { gq.push(r.u32()? as i32); }
+                if channel >= channels || side > 3 || (side != 2 && gq[channel as usize] == 0) || (side == 3 && a_q == 0 && b_q == 0) || (side == 2 && (gq.iter().filter(|&&g| g == 1).count() != 1 || gq.iter().filter(|&&g| g == 2).count() > 1 || gq.iter().any(|&g| g != 0 && g != 1 && g != 2) || gq[channel as usize] != 0)) { return err("bad solve entry"); }
+                solve.push(Solve { channel, side, a_q, b_q, gq }); } }
         if frame_size == 0 || frames_per_seg == 0 { return err("bad frame size"); }
         // v1.1 hardening: bound every size before anything is allocated from it
         if frame_size > 1 << 20 || frames_per_seg > 1 << 16 || channels == 0 || channels > 4096 || branches.is_empty() || branches.len() > 8192 { return err("header limits"); }
@@ -136,12 +147,15 @@ impl Header {
         if branches[0].kind != BR_ROOT { return err("first branch must be the stereo root"); }
         for b in &branches { if b.kind > BR_SPATIAL || (b.kind != BR_ROOT && b.channel >= channels) { return err("bad branch"); } }
         let is_l2 = |c: u16| branches.iter().any(|b| b.kind == BR_CHANNEL && b.channel == c);
-        if solve.windows(2).any(|w| w[0].side < 2 && w[1].side == 2) { return err("bad solve order"); }
+        if solve.windows(2).any(|w| w[0].side != 2 && w[1].side == 2) { return err("bad solve order"); }
+        let mut root_solves: Vec<&Solve> = Vec::new();
         for s in &solve { if s.side == 2 { let p = s.gq.iter().position(|&g| g != 0).unwrap_or(0) as u16;
                 let ps: Vec<u16> = s.gq.iter().enumerate().filter(|(_, &g)| g != 0).map(|(k, _)| k as u16).collect(); let _ = p;
                 if !root_pred || !is_l2(s.channel) || ps.iter().any(|&p| !is_l2(p) || solve.iter().any(|t| t.channel == p)) || solve.iter().filter(|t| t.channel == s.channel).count() != 1 { return err("bad partner entry"); } continue; }
             if !(root_mode == ROOT_DOWNMIX || root_mode == ROOT_DOWNMIX_I24) || !root_pred || !is_l2(s.channel)
-            || solve.iter().filter(|t| t.channel == s.channel || (t.side == s.side)).count() != 1 { return err("bad solve entry"); } }
+            || solve.iter().filter(|t| t.channel == s.channel || (t.side == s.side)).count() != 1 { return err("bad solve entry"); }
+            root_solves.push(s); }
+        if root_solves.len() > 2 || (root_solves.len() == 2 && root_solves[0].gq[root_solves[1].channel as usize] != 0) { return err("bad solve entry"); }
         let seg = frame_size as u64 * frames_per_seg as u64;
         if total_samples > 1 << 40 || nseg as u64 != (total_samples + seg - 1) / seg { return err("segment count mismatch"); }
         Ok(Header { sample_rate, format, profile, channels, frame_size, frames_per_seg, total_samples, nseg, root_mode, root_a, root_b, root_pred, branches, presets, spatial_off, spatial_len, solve })
@@ -327,7 +341,7 @@ pub fn hdr_expand_needs(h: &Header, need: &mut [bool]) {
     let mut all = false; let mut add = vec![];
     for (b, br) in h.branches.iter().enumerate() { if !need[b] || br.kind != BR_CHANNEL { continue; }
         for s in h.solve.iter().filter(|s| s.channel == br.channel) {
-            if s.side < 2 { all = true; } else { for (p, _) in s.gq.iter().enumerate().filter(|(_, &g)| g != 0) {
+            if s.side != 2 { all = true; } else { for (p, _) in s.gq.iter().enumerate().filter(|(_, &g)| g != 0) {
                 if let Some(pb) = h.branches.iter().position(|x| x.kind == BR_CHANNEL && x.channel as usize == p) { add.push(pb); } } } } }
     if all { for (b, br) in h.branches.iter().enumerate() { if br.kind == BR_CHANNEL || br.kind == BR_ROOT { need[b] = true; } } }
     for b in add { need[b] = true; }
@@ -385,11 +399,41 @@ fn choose_solve(d: &Downmix, energy: &[f64], is_int: bool) -> Vec<Solve> {
     let sc = |s: usize, c: usize| -> Option<f64> { let g = gq[s][c] as f64 / scale; if gq[s][c] <= 0 || energy[c] <= 0.0 || g < 0.2 { None } else { Some((energy[c].sqrt() * g).ln()) } };
     let mut best: Option<(f64, Vec<Solve>)> = None;
     for s1 in 0..2 { for c1 in 0..nch { let Some(a) = sc(s1, c1) else { continue };
-        let one = vec![Solve { channel: c1 as u16, side: s1 as u8, gq: gq[s1].clone() }];
+        let one = vec![Solve { channel: c1 as u16, side: s1 as u8, a_q: 0, b_q: 0, gq: gq[s1].clone() }];
         if best.as_ref().map_or(true, |b| b.1.len() < 2 && a > b.0) { best = Some((a, one.clone())); }
         let s2 = 1 - s1; for c2 in 0..nch { if c2 == c1 || gq[s1][c2] != 0 { continue; } let Some(b2) = sc(s2, c2) else { continue };
-            let mut two = one.clone(); two.push(Solve { channel: c2 as u16, side: s2 as u8, gq: gq[s2].clone() });
+            let mut two = one.clone(); two.push(Solve { channel: c2 as u16, side: s2 as u8, a_q: 0, b_q: 0, gq: gq[s2].clone() });
             if best.as_ref().map_or(true, |b| b.1.len() < 2 || a + b2 > b.0) { best = Some((a + b2, two)); } } } }
+    // v2.4 joint 2x2 root-solve (side 3): eliminate c2 from a*L + b*R so c1 depends only on (L, R) and {k != c1, c2}, then solve c2 from L or R.
+    if std::env::var_os("UPA_NO_SOLVE22").is_none() {
+        for c1 in 0..nch { if energy[c1] <= 0.0 { continue; }
+            for c2 in 0..nch { if c2 == c1 || energy[c2] <= 0.0 { continue; }
+                let (gl2, gr2) = d.stat[c2]; let s2 = if gr2.abs() >= gl2.abs() { 1 } else { 0 };
+                let Some(b2) = sc(s2, c2) else { continue };
+                if gq[1 - s2][c2] == 0 { continue; } // already covered by side 0/1 exact pair
+                let norm = gr2.hypot(gl2); if norm < 1e-12 { continue; }
+                let a_q = ((gr2 / norm) * 16777216.0).round() as i32;
+                let b_q = ((-gl2 / norm) * 16777216.0).round() as i32;
+                if a_q == 0 && b_q == 0 { continue; }
+                let (af, bf) = (a_q as f64 / 16777216.0, b_q as f64 / 16777216.0);
+                let ab_norm = af.hypot(bf);
+                let mut gq1 = vec![0i32; nch]; let mut ok = true;
+                for k in 0..nch { if k == c2 { continue; }
+                    let q = ((af * d.stat[k].0 + bf * d.stat[k].1) * scale).round();
+                    if q.abs() >= 2147483647.0 { ok = false; break; } gq1[k] = q as i32; }
+                if !ok || gq1[c1] == 0 { continue; }
+                let g1 = (gq1[c1] as f64 / scale).abs() / ab_norm;
+                if g1 < 0.2 { continue; }
+                let score = (energy[c1].sqrt() * g1).ln() + b2;
+                if best.as_ref().map_or(true, |b| b.1.len() < 2 || score > b.0) {
+                    best = Some((score, vec![
+                        Solve { channel: c1 as u16, side: 3, a_q, b_q, gq: gq1 },
+                        Solve { channel: c2 as u16, side: s2 as u8, a_q: 0, b_q: 0, gq: gq[s2].clone() },
+                    ]));
+                }
+            }
+        }
+    }
     best.map(|b| b.1).unwrap_or_default()
 }
 /// Encode a WAV file. With material_tuning (any --level), runs the level's v2.3.1 plans for this input and keeps the smallest.
@@ -498,7 +542,7 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
             else if let Some(d) = &dm { Some(d.stat.clone()) } else { None };
         let two: Option<f64> = match std::env::var("UPA_PARTNER2") { Ok(v) => v.parse().ok(), Err(_) => if o.level == Level::Ultra { Some(0.05) } else { None } };
         let pr = choose_partners(inp, &l2, total, sr, rw.as_deref(), two)?; // partner entries come first: a root-solved channel's signal reads every other channel, partner targets included (SPEC 9.4)
-        let mut tab: Vec<Solve> = pr.into_iter().map(|(c, p, q)| { let mut gq = vec![0i32; nch]; gq[p] = 1; if let Some(q) = q { gq[q] = 2; } Solve { channel: c as u16, side: 2, gq } }).collect();
+        let mut tab: Vec<Solve> = pr.into_iter().map(|(c, p, q)| { let mut gq = vec![0i32; nch]; gq[p] = 1; if let Some(q) = q { gq[q] = 2; } Solve { channel: c as u16, side: 2, a_q: 0, b_q: 0, gq } }).collect();
         tab.extend(hdr.solve.drain(..)); hdr.solve = tab;
     }
     let solve = hdr.solve.clone();
@@ -549,7 +593,7 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
                     frame::encode_root_chain_t(l, r, fs, &window, mo, ip, o.stereo_search, true, inner).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(h_i(H0, &l[a..e]), &r[a..e])) }).collect::<Vec<_>>()
                 } else { let c = brs[b].channel as usize; let rt = if rp { Some([&l[..], &r[..]]) } else { None };
                     let sv = solve.iter().position(|s| s.channel as usize == c).map(|q| { let s = &solve[q]; let g = |k: usize| Some(ChRef::I(&v[k][..]));
-                        (solve_signal(s, if s.side == 0 { l } else { r }, &g, false), partner_r(s, l.len(), &g)) });
+                        (solve_signal(s, l, r, &g, false), partner_r(s, l.len(), &g)) });
                     let rt = match &sv { Some((s, Some(s2))) => Some([&s[..], &s2[..]]), Some((s, None)) => Some([&s[..], &s[..]]), None => rt };
                     let fv = frame::encode_chain(&v[c], rt, fs, &window, mo, ip); debug_assert_eq!(fv.len(), nfr);
                     fv.into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_i(H0, &v[c][a..e])) }).collect() },
@@ -567,7 +611,7 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
             (RootSig::F(l, r), _) if b == 0 => frame::encode_root_float_chain(l, r, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(h_f(H0, &l[a..e]), &r[a..e])) }).collect(),
             (_, Seg::F(v)) => { let c = branches[b].channel as usize; let rt = match (root, rp) { (RootSig::I(l, r), true) => Some([&l[..], &r[..]]), _ => None };
                 let sv = match (root, solve.iter().position(|s| s.channel as usize == c)) { (RootSig::I(l, r), Some(q)) => { let s = &solve[q]; let g = |k: usize| Some(ChRef::F(&v[k][..]));
-                    Some((solve_signal(s, if s.side == 0 { l } else { r }, &g, true), partner_r(s, l.len(), &g))) } _ => None };
+                    Some((solve_signal(s, l, r, &g, true), partner_r(s, l.len(), &g))) } _ => None };
                 let (rt, frac) = match &sv { Some((s, Some(s2))) => (Some([&s[..], &s2[..]]), SOLVE_FRAC_F32), Some((s, None)) => (Some([&s[..], &s[..]]), SOLVE_FRAC_F32), None => (rt, 0) };
                 frame::encode_float_chain_rf(&v[c], rt, frac, fs, &window, mo, fp).into_iter().enumerate().map(|(k, f)| { let (a, e) = fr(k); (f, h_f(H0, &v[c][a..e])) }).collect() }
             _ => unreachable!() } });
@@ -929,7 +973,7 @@ impl UpaFile {
                         let (rl, rr) = match &roots[i] { Some((Chan::I(l), Chan::I(r))) => (l, r), _ => return err("solved channel needs the integer root") };
                         let sv = &hdr.solve[q]; let b = chbr[bi];
                         let s = { let get = |k: usize| { let bk = boc.get(k).copied().flatten()?; let pk = chbr.iter().position(|&x| x == bk)?; dec_r[pk * nsg + i].as_ref().map(chref) };
-                            (solve_signal(sv, if sv.side == 0 { rl } else { rr }, &get, flt), partner_r(sv, rl.len(), &get)) };
+                            (solve_signal(sv, rl, rr, &get, flt), partner_r(sv, rl.len(), &get)) };
                         let (s, s2) = s;
                         let blob = blobs[b].as_ref().unwrap(); let fr = splitr(blob)?; if fr.len() != *nfr { return err("frame count"); }
                         let mut ctx = frame::Ctx::default(); let mut hs = vec![];

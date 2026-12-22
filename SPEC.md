@@ -204,11 +204,12 @@ Everything in 0x01-0x04 is unchanged and still decodes. A 2.4 encoder writes 0x0
 A downmix root (root_mode 0 or 3) is a known linear mix of the channels, so it carries about two channels of information that the
 Level 2 branches would otherwise code again. In 0x05 up to two Level 2 channels are **solved** from it.
 * **Header**: after spatial_off / spatial_len, `n_solve u16` (0..channels), then per entry `channel u16, side u8` (0 = root L, 1 = root R,
-  2 = partner entry, 9.4) and `channels x gq i32` (Q24 gains). At most two entries have side 0/1. Decoders must reject: side > 2; for side 0/1 entries: channel >= channels, gq[channel] = 0, a channel that is not a Level 2
-  channel branch, a root_mode other than 0/3, root_pred = 0, two entries with the same channel or side, and (two side 0/1 entries) gq0[channel1] != 0
+  2 = partner entry, 9.4; 3 = joint two-side root solve `a*L + b*R`), for side 3 only `a_q i32, b_q i32` (Q24 root-side weights), and `channels x gq i32` (Q24 gains). At most two entries have side != 2. Decoders must reject: side > 3; for side != 2 entries: channel >= channels, gq[channel] = 0, side 3 with a_q = b_q = 0, a channel that is not a Level 2
+  channel branch, a root_mode other than 0/3, root_pred = 0, two entries with the same channel or side, and (two root-solve entries) gq0[channel1] != 0
   (the first entry must not depend on the second).
 * **Solved signal** for entry (c, side, gq) over a segment, with D = the decoded root substream of that side and x_k the decoded samples of
   every other channel (k != c, gq[k] != 0; the first entry's solved channel counts as decoded for the second entry):
+  For side 3, `D = (a_q * 2^-24) * D_L + (b_q * 2^-24) * D_R` (evaluated in IEEE-754 binary64, then scaled by `2^-E`).
   `a = D * 2^-E - sum_k (gq[k] * 2^-24) * x_k`, `s = round(a / (gq[c] * 2^-24) * 2^F)`, evaluated in IEEE-754 binary64 with one rounding per
   operation, k ascending, no fused multiply-add (E = 23, F = 16 for float32 files; E = 0, F = 0 for integer files; float x_k that are NaN/Inf count as 0;
   round = half away from zero; a non-finite s is 0; s is clamped to +-4e18). Products are exact in binary64 (|gq| < 2^31, |x| < 2^25)
@@ -221,8 +222,8 @@ Level 2 branches would otherwise code again. In 0x05 up to two Level 2 channels 
 * Encoder (not normative): used when the root is a static-gain downmix (no dynamic object pans) and the chains are stateful. gq[k] = round(g_k * master * 2)
   for float files (D ~ sum g_k * master * x_k on the int24 grid), round(g_k * master * 2^24) for integer files. The pair is chosen to maximise
   sum ln(rms_c * g_c) under the ordering rule. `UPA_NO_SOLVE=1` disables it.
-  Measured (#100 7.2.4 f32 192 kHz, 30 s excerpt): default 48.974 -> 44.805 %, max 48.696 -> 44.570 %; full length default 52.286 -> 47.962 %
-  (WavPack -hhx6 50.725 %). A joint two-side solve of the first entry measured only -0.07 points more and was not adopted.
+  Measured (#100 7.2.4 f32 192 kHz, 30 s excerpt): default 48.974 -> 44.805 % (-0.071 pt more to 44.734 % with side 3), max 48.696 -> 44.570 %; full length default 52.286 -> 47.962 %
+  (WavPack -hhx6 50.725 %). Side 3 (joint 2x2 root-solve, eliminating the second solved channel from `a*L + b*R`) enables solving two channels on static downmix roots where every channel contributes to both L and R (e.g. default +-30 deg pan layout, where side 0/1 alone solved only 1 channel): `u48_30s_16ch` f32 default 46.742 -> 44.081 % (-2.661 pt), `u48_30s_32ch` f32 default 49.356 -> 48.304 % (-1.052 pt), `t100` 30 s without spatial JSON default 46.813 -> 44.628 % (-2.184 pt), `lm16` int24 downmix default 43.068 -> 39.369 % (-3.699 pt). `UPA_NO_SOLVE22=1` disables side 3.
 
 ### 9.2 Encoder memory budget (not normative)
 At `max` the encoder runs several plans and keeps the smallest. Since 2.4 each plan has an estimated working set (input batch + per-thread chain

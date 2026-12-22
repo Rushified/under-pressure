@@ -281,3 +281,45 @@ fn v24_adm_bwf_descriptors_and_selective_decode() {
     assert_eq!(u.resolve_channels("bed").unwrap(), vec![Sel::Ch(0), Sel::Ch(1)]);
 }
 
+
+
+#[test]
+fn v24_joint_2x2_solve_bitexact() {
+    // 6 ch int24 and 6 ch float32 with static pan(+-30 deg) downmix root (no channel has zero gain on either side).
+    // Without side=3 only 1 channel could be solved; with side=3 (joint 2x2 solve) two channels are solved.
+    let (nch, n) = (6usize, 48000 * 2 + 13);
+    let mut r = Rng(424242);
+    let mut idata: Vec<Vec<u32>> = vec![vec![0; n]; nch];
+    let mut st = [0i64; 6];
+    for t in 0..n {
+        for c in 0..nch {
+            st[c] = (st[c] * 255 / 256 + (r.next() % 8001) as i64 - 4000).clamp(-4_000_000, 4_000_000);
+            idata[c][t] = (st[c] as i32 as u32) & 0xffffff;
+        }
+    }
+    let wi = tmp("solve22_int.wav"); write_wav(&wi, nch as u16, 48000, false, &idata);
+    let pi = tmp("solve22_int.upa"); let mut o = EncodeOptions::default(); o.root = RootMode::Downmix; encode_file(&wi, &pi, &o).unwrap();
+    let hi = UpaFile::open(&pi).unwrap().hdr; assert_eq!(hi.profile, PROFILE_V24);
+    assert!(hi.solve.iter().any(|s| s.side == 3), "int24 joint 2x2 solve entry (side 3) chosen");
+    assert_eq!(hi.solve.iter().filter(|s| s.side != 2).count(), 2, "two root-solved channels");
+    let all: Vec<Sel> = (0..nch as u16).map(Sel::Ch).collect();
+    let (dec_i, _) = decode_all(&pi, &all); assert_eq!(dec_i, idata, "int24 side=3 full decode bit-exact");
+    for s in &hi.solve { let (one, _) = decode_all(&pi, &[Sel::Ch(s.channel)]); assert_eq!(one[0], idata[s.channel as usize], "int24 side=3 selective"); }
+
+    let mut fdata: Vec<Vec<u32>> = vec![vec![0; n]; nch];
+    let mut sf = [0.0f32; 6];
+    for t in 0..n {
+        for c in 0..nch {
+            sf[c] = sf[c] * 0.995 + ((r.next() % 2001) as f32 - 1000.0) * 3e-5;
+            fdata[c][t] = sf[c].to_bits();
+        }
+    }
+    fdata[1][777] = f32::NAN; fdata[4][888] = f32::NEG_INFINITY;
+    let wf = tmp("solve22_f32.wav"); write_wav(&wf, nch as u16, 48000, true, &fdata);
+    let pf = tmp("solve22_f32.upa"); encode_file(&wf, &pf, &o).unwrap();
+    let hf = UpaFile::open(&pf).unwrap().hdr; assert_eq!(hf.profile, PROFILE_V24);
+    assert!(hf.solve.iter().any(|s| s.side == 3), "float32 joint 2x2 solve entry (side 3) chosen");
+    assert_eq!(hf.solve.iter().filter(|s| s.side != 2).count(), 2, "two float32 root-solved channels");
+    let (dec_f, _) = decode_all(&pf, &all); assert_eq!(dec_f, fdata, "float32 side=3 full decode bit-exact");
+    for s in &hf.solve { let (one, _) = decode_all(&pf, &[Sel::Ch(s.channel)]); assert_eq!(one[0], fdata[s.channel as usize], "float32 side=3 selective"); }
+}

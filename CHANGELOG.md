@@ -6,6 +6,7 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 
 ### Format (profile 0x05)
 - Root-solved Level 2 channels (SPEC 9.1): with a static downmix root, up to two channels are predicted from the root minus the other channels.
+- Joint 2x2 root-solve (SPEC 9.1, side 3): when both solved channels contribute to both L and R (such as default +-30 deg downmix layouts where side 0/1 alone solved only 1 channel), the first entry solves from `a*L + b*R` with the second channel eliminated, then the second solves normally. Bit-exact real coded bytes: 16-ch f32 default 46.74 -> 44.08 % (-2.66 pt), 32-ch f32 default 49.36 -> 48.30 % (-1.05 pt), 16-ch int24 downmix default 43.07 -> 39.37 % (-3.70 pt), 7.2.4 #100 excerpt without spatial JSON 46.81 -> 44.63 % (-2.18 pt), with spatial JSON 44.80 -> 44.73 % (-0.07 pt).
   Full-length #100 (7.2.4 float 192 kHz): default 52.286 -> 47.962 %, max -> 47.785 % (WavPack -hhx6 50.725 %).
 
 - Partner-predicted Level 2 channels (SPEC 9.4): solve entries with side 2 predict an integer or float32 channel from one other channel (e.g. L/R
