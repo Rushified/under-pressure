@@ -27,6 +27,7 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - New ultra preset (`-p ultra`, Level::Ultra, FFI level 3; SPEC 9.5): one ~1 s-segment plan, LMS cascades <= 512 taps, two-partner
   prediction for integer files with >= 64 channels; 3-63 channels compete with the max plans (size <= max). leadme128_60s: max 40.907 % ->
   ultra 40.334 %, encode 2977 -> 79.6 s, RAM 9.70 GB -> 266 MB, decode 1t ~68 -> ~32 s, 8t ~16.3 -> ~4.8 s. 64 ch: 37.932 -> 36.847 %.
+- 16-63 ch ultra bounded 2-plan path + long-segment batch RAM cap (SPEC 9.5): eliminates the 16/32-ch encode time & RAM cliff (int24 16ch 131.5 -> 36.8 s, 2.97 GB -> 487 MB; int24 32ch 248.9 -> 50.9 s, 4.23 GB -> 619 MB, 8t decode 3.45 -> 2.02 s; f32 16ch 59.2 -> 18.9 s, 481 MB; f32 32ch 109.0 -> 28.9 s, 493 MB).
 - ultra now also applies to multichannel float32 (same channel-count rules; SPEC 9.5): first 30 s of uni48 (128 ch) max 48.539 ->
   ultra 47.880 %, encode 373 -> 41 s, RAM 7.75 GB -> 273 MB, decode 1t ~27 -> ~16 s, 8t ~5.7 -> ~2.6 s; #100 (13 ch) ultra = max =
   424,373,007 B (47.228 %, was 47.785 %).

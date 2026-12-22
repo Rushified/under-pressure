@@ -190,8 +190,9 @@ impl RootMode {
 /// UPA_ST_PRESETS (env) or EncodeOptions::lms_presets override the preset list; frame_ms / seg_frames can still be set after.
 /// v2.4 ultra LMS presets: every PRESETS7 cascade with at most 512 taps per stage (decode cost bounded; 1024/2048-tap cascades excluded).
 pub const ULTRA_PRESETS: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 9, 12, 13];
-/// v2.4 ultra: channel count from which the single-plan path is used (below it the ultra plan competes with the max plans).
+/// v2.4 ultra: channel count from which the single-plan path is used (16..63 use 2 bounded plans; 3..15 compete with max plans).
 pub const ULTRA_MIN_CH: usize = 64;
+pub const ULTRA_COMPACT_MIN_CH: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Level { Fast, #[default] Default, Max, Ultra }
 impl Level {
@@ -251,7 +252,9 @@ impl EncodeOptions {
             // v2.4 ultra: one short-segment plan for integer multichannel (partners carry the cross-channel gain, no plan search);
             // stereo / mono use the max plans (size == max); multichannel float32 uses the same rules as integer since float partners.
             Level::Ultra if nch >= ULTRA_MIN_CH => vec![mk(long, ULTRA_PRESETS.to_vec(), 2)],
-            // 3..63 channels: the ultra plan competes with the max plans (run as max, no second partner); smallest wins, so size <= max.
+            // 16..63 channels: 2 bounded-RAM plans (1 s ultra <=512 taps + 10 s full-preset, both with two-partner search; no whole-file 4 GB plans).
+            Level::Ultra if nch >= ULTRA_COMPACT_MIN_CH => vec![mk(long, ULTRA_PRESETS.to_vec(), 2), mk((long.0, 60u32), all.clone(), 2)],
+            // 3..15 channels: the ultra plan competes with the max plans (run as max, no second partner); smallest wins, so size <= max.
             Level::Ultra if nch > 2 => { let mut v: Vec<EncodeOptions> = Level::Max.plans_for(self, bits, float, nch, bed_pair);
                 v.push(mk(long, ULTRA_PRESETS.to_vec(), 2)); v }
             Level::Max | Level::Ultra => { let mut v = if float && nch > 2 { vec![mk(short, all.clone(), 2), mk(long, all.clone(), 2)] } else { vec![mk(long, all.clone(), 2), mk(long24, all.clone(), 2), mk(mid, all.clone(), 2), mk(short, all.clone(), 2)] };
@@ -561,7 +564,9 @@ fn encode_file_raw(inp: &str, outp: &str, o: &EncodeOptions) -> Result<EncodeSta
     let seg_mem = (seg as usize).saturating_mul(nch + 2).saturating_mul(16).max(1);
     // v2.3.1 round 2: up to 64 segments per batch (memory-capped) so the (segment, branch) chains form one long work queue: better
     // load balance for the uneven max-tier chains than 8-segment batches with a barrier each.
-    let kb_max = if stateful_int { ((16 * th + n_audio - 1) / n_audio.max(1)).clamp(1, 64).min((768usize << 20) / seg_mem).max(1) } else { 1 };
+    let kb_target = if seg >= 200_000 { 2 * th } else { 16 * th };
+    let kb_cap = if seg >= 200_000 { 256usize << 20 } else { 768usize << 20 };
+    let kb_max = if stateful_int { ((kb_target + n_audio - 1) / n_audio.max(1)).clamp(1, 64).min(kb_cap / seg_mem).max(1) } else { 1 };
     let mut s0 = 0u64;
     while s0 < nseg as u64 {
     let kb = (kb_max as u64).min(nseg as u64 - s0);

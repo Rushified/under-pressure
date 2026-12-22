@@ -282,9 +282,14 @@ dependency waves in parallel: a partner entry waits for its partner, a side 0/1 
 `--level ultra` / `-p ultra` / Level::Ultra / FFI level 3. Integer files with >= 64 channels (ULTRA_MIN_CH) use one plan (no plan search):
 ~170.7 ms frames x 6 (~1 s segments, so decode stays parallel and skippable), LMS cascades of at most 512 taps (PRESETS7 1-7, 9, 12, 13),
 JX as max, and partner entries with a second partner (9.4) when least squares on (p, q) beats p alone by >= 0.05 bit/sample on the probes
-(UPA_PARTNER2 overrides; the pre-screen reuses the O(N^2) Gram terms of 9.4, a small cost next to coding). Integer files with 3-63 channels
-run that plan next to the max plans (which keep single partners) and keep the smallest file, so size <= max; mono and stereo use the
-max plans. Since float partners (9.4) exist, multichannel float32 follows the same rules by channel count (>= 64 / 3-63).
+(UPA_PARTNER2 overrides; the pre-screen reuses the O(N^2) Gram terms of 9.4, a small cost next to coding). Files with 16-63 channels (ULTRA_COMPACT_MIN_CH = 16) run 2 bounded-RAM plans (the 1 s ultra plan <= 512 taps and a 10 s-segment
+full-preset plan, both with two-partner search; no whole-file 4 GB plans) and keep the smallest. Files with 3-15 channels run the
+ultra plan next to the max plans (which keep single partners) and keep the smallest file, so size <= max; mono and stereo use the
+max plans. Multichannel float32 follows the same channel-count rules (>= 64 / 16-63 / 3-15). Long-segment batching (seg >= 200k samples)
+caps batch depth to 2*threads and 256 MB so 16/32-ch encodes stay under ~620 MB RSS (down from 3.0-4.2 GB).
+Measured 16/32-ch ultra scaling (2 bounded plans, 8t, bit-exact): int24 16ch 37.427 % (36.8 s, 487 MB, dec 4.34/1.06 s vs old 131.5 s / 2.97 GB);
+int24 32ch 38.058 % (50.9 s, 619 MB, dec 9.74/2.02 s vs old 248.9 s / 4.23 GB / 3.45 s @8t); f32 16ch 43.351 % (18.9 s, 481 MB, dec 1.35/0.23 s);
+f32 32ch 47.428 % (28.9 s, 493 MB, dec 4.35/1.07 s).
 Measured (pair root on channels 0/1, 8 threads, MD5 OK):
 * leadme128_60s (128 ch int24 48 kHz): max 452,395,351 B 40.907 % (2977 s, 9.70 GB) -> ultra 446,066,055 B 40.334 % (-0.57 pt; 79.6 s, 266 MB);
   interleaved decode 1t 68.92/67.09 -> 31.89/32.55 s, 8t 16.13/16.50 -> 4.95/4.61 s.
