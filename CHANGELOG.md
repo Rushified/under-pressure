@@ -61,6 +61,17 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   in LMS dispatch. Interleaved A/B (medians, MD5 OK): #100 default @1t 11.14 -> 10.24 s (-8.1 %, vs WavPack -hhx6 11.24 s) / @8t 1.81 ->
   1.64 s; leadme128_60s default @1t 27.55 -> 20.16 s (-26.8 %) / @8t 3.74 -> 3.61 s; t042 (16-bit) default @1t 0.306 -> 0.259 s (-15.4 %);
   t073 (24-bit) default @1t 0.420 -> 0.365 s (-13.1 %).
+- Decode-speed pass (decoder-only, bit-identical; encoded bytes unchanged): branchless AVX2 16/32-tap undo2 (weight update always
+  applied via sign, MAC path specialised by const generic), AVX-512BW + VNNI register-resident 256/512-tap decode kernel
+  (UPA_NO_VNNI=1 falls back to the AVX-512BW kernel), branchless 4-tap undo_reg4 with off-critical-path partial dot that also writes
+  carried frame state directly (no scratch copy), reuse of per-stage scratch buffers in stage_st, 4-way unrolled pre-resized LPC
+  restore_fixed, and ARM NEON ports of undo2 (16/32 taps) and undo3 (>= 48 taps, multiple of 16). Interleaved 5-rep idle A/B vs
+  6e08b94 (medians, MD5 OK): t004 default @1t 0.697 -> 0.620 s (-11.1 %) / @8t 0.146 -> 0.143 s (-2.0 %); t042 default @1t 0.265 ->
+  0.255 s (-3.8 %) / @8t 0.065 -> 0.062 s (-4.6 %); leadme128_60s default @1t 21.883 -> 19.707 s (-9.9 %) / @8t 4.052 -> 3.630 s
+  (-10.4 %); leadme128_60s ultra @1t 26.154 -> 25.384 s (-2.9 %) / @8t 3.833 -> 3.642 s (-5.0 %); t073 default @8t 0.086 -> 0.083 s
+  (-3.5 %, 9-rep tiebreaker), @1t flat; #100 default flat. AVX-512 restore_w / restore_jx variants and 32-tap AVX-512 LMS were tried
+  and dropped (7-16 % regressions from ZMM transition cost). 5-way MD5 parity (x86, x86 new, ARM NEON, ARM scalar, ARM NEON without
+  undo2/3) across all 6 probe files.
 
 ### CLI
 - ADM BWF and channel descriptors (SPEC 9.6): `upa encode` keeps `bext` / `chna` / `axml` byte-exact (static blob key `upa_adm`), maps

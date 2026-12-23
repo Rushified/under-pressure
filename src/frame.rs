@@ -453,12 +453,30 @@ fn restore_w(h: &[i64], res: &[i64], c: &[i32], sh: u32) -> Vec<i64> {
     for i in i0..res.len() { let idx = hl + i; let w = &b[idx - p..idx]; let s = w.iter().zip(&cr).fold(0i64, |s, (x, k)| s.wrapping_add(k.wrapping_mul(*x))); b.push(res[i].wrapping_add(s >> sh)); }
     b.split_off(hl)
 }
-/// v2.4 P3 step 4: restore with the order as a compile-time constant (fully unrolled window dot; same wrapping sums, bit-identical).
+/// v2.4 P3 step 4+: restore with compile-time order, pre-resized buffer, and 4-way accumulator tree (bit-identical).
 #[inline(always)]
 fn restore_fixed<const P: usize>(b: &mut Vec<i64>, hl: usize, res: &[i64], c: &[i32], sh: u32) {
     let mut cr = [0i64; P]; for j in 0..P { cr[j] = c[P - 1 - j] as i64; }
-    for &r in res { let idx = b.len(); let w: &[i64; P] = b[idx - P..idx].try_into().unwrap(); let mut s = 0i64;
-        for j in 0..P { s = s.wrapping_add(cr[j].wrapping_mul(w[j])); } b.push(r.wrapping_add(s >> sh)); }
+    let base = b.len(); let n = res.len();
+    b.resize(base + n, 0);
+    let bp = b.as_mut_ptr();
+    unsafe {
+        for i in 0..n {
+            let w = bp.add(base + i - P);
+            let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
+            let mut j = 0;
+            while j + 4 <= P {
+                s0 = s0.wrapping_add(cr[j].wrapping_mul(*w.add(j)));
+                s1 = s1.wrapping_add(cr[j + 1].wrapping_mul(*w.add(j + 1)));
+                s2 = s2.wrapping_add(cr[j + 2].wrapping_mul(*w.add(j + 2)));
+                s3 = s3.wrapping_add(cr[j + 3].wrapping_mul(*w.add(j + 3)));
+                j += 4;
+            }
+            while j < P { s0 = s0.wrapping_add(cr[j].wrapping_mul(*w.add(j))); j += 1; }
+            let s = s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3));
+            *bp.add(base + i) = (*res.get_unchecked(i)).wrapping_add(s >> sh);
+        }
+    }
     let _ = hl;
 }
 fn coef_width(co: &[i32]) -> u32 { co.iter().map(|&c| 64 - zz(c as i64).leading_zeros()).max().unwrap_or(0) }
