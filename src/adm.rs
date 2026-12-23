@@ -202,7 +202,7 @@ pub fn parse_adm_descriptors(adm: &AdmChunks, nch: u16) -> Vec<ChanDesc> {
                     // Fallback: AT_00010001_01 -> AC_00010001
                     if let Some(tf) = &cur_tf_id {
                         if tf.starts_with("AT_") && tf.len() >= 11 {
-                            tf_to_cf.insert(tf.clone(), format!("AC_{}", &tf[3..11]));
+                            if let Some(x) = tf.get(3..11) { tf_to_cf.insert(tf.clone(), format!("AC_{}", x)); }
                         }
                     }
                 }
@@ -218,7 +218,7 @@ pub fn parse_adm_descriptors(adm: &AdmChunks, nch: u16) -> Vec<ChanDesc> {
         let oid = uid_to_obj.get(&e.track_uid).or_else(|| pack_to_obj.get(&e.pack_format_id));
         let cf_id = tf_to_cf.get(&e.track_format_id).cloned().or_else(|| {
             if e.track_format_id.starts_with("AT_") && e.track_format_id.len() >= 11 {
-                Some(format!("AC_{}", &e.track_format_id[3..11]))
+                e.track_format_id.get(3..11).map(|x| format!("AC_{}", x))
             } else { None }
         });
         let (cf_nm, cf_role) = cf_id.as_ref().and_then(|k| cf_info.get(k)).cloned().unwrap_or_default();
@@ -421,7 +421,7 @@ pub fn parse_adm_keyframes(adm: &AdmChunks, nch: u16) -> BTreeMap<u16, Vec<AdmKe
         let ch = e.track_index.saturating_sub(1);
         if ch >= nch { continue; }
         if e.track_format_id.starts_with("AT_") && e.track_format_id.len() >= 11 {
-            cf_to_ch.entry(format!("AC_{}", &e.track_format_id[3..11])).or_insert(ch);
+            if let Some(x) = e.track_format_id.get(3..11) { cf_to_ch.entry(format!("AC_{}", x)).or_insert(ch); }
         }
     }
     let xml = String::from_utf8_lossy(axml);

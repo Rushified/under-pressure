@@ -17,10 +17,19 @@ pub fn read_info(path: &str) -> Result<WavInfo> {
             b"ds64" => { let mut b = [0u8; 16]; f.read_exact(&mut b)?; ds64 = Some(u64::from_le_bytes(b[8..16].try_into().unwrap())); }
             b"fmt " => {
                 let mut b = vec![0u8; (sz as usize).min(40)]; f.read_exact(&mut b)?;
+                // v2.4 fuzz fix: a fmt chunk shorter than its 16 mandatory bytes (while the file continues) indexed past `b`.
+                if b.len() < 16 { return err(format!("invalid WAV fmt chunk: {} bytes (need at least 16)", b.len())); }
                 let tag = u16::from_le_bytes([b[0], b[1]]); let ch = u16::from_le_bytes([b[2], b[3]]);
                 let sr = u32::from_le_bytes(b[4..8].try_into().unwrap()); let ba = u16::from_le_bytes([b[12], b[13]]); let bits = u16::from_le_bytes([b[14], b[15]]);
                 let sub = if tag == 0xFFFE && b.len() >= 26 { u16::from_le_bytes([b[24], b[25]]) } else { tag };
                 fmt = Some((ch, sr, ba, bits, sub == 3));
+                // v2.4 fuzz fix: reject inconsistent headers before any PCM is read. A zero block align divided by zero in
+                // encode_file / manifest assembly, and a block align smaller than channels * bytes-per-sample made read_seg
+                // index past its buffer. Valid files always have block_align == channels * bytes-per-sample.
+                let width: u32 = if bits == 0 { 0 } else { (bits as u32 + 7) / 8 };
+                if ch == 0 || ba == 0 || (ba as u32) < ch as u32 * width {
+                    return err(format!("invalid WAV fmt chunk: channels={} bits={} block_align={}", ch, bits, ba));
+                }
             }
             b"data" => {
                 let (ch, sr, ba, bits, fl) = fmt.ok_or_else(|| crate::UpaError("fmt missing".into()))?;
@@ -38,6 +47,8 @@ impl PcmReader {
     pub fn open(path: &str) -> Result<PcmReader> { let info = read_info(path)?; Ok(PcmReader { f: File::open(path)?, info }) }
     pub fn read_seg(&mut self, start: u64, cnt: usize, threads: usize) -> Result<Seg> {
         let ba = self.info.block_align as usize; let nch = self.info.channels as usize;
+        let width = if self.info.float { 4 } else if self.info.bits == 16 { 2 } else { 3 };
+        if ba == 0 || ba < nch * width { return err("invalid WAV block align"); }
         let mut buf = vec![0u8; cnt * ba];
         self.f.seek(SeekFrom::Start(self.info.data_offset + start * ba as u64))?; self.f.read_exact(&mut buf)?;
         let b = &buf;

@@ -26,6 +26,8 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 - Spatial metadata: object series values past the end of the audio (e.g. a final keyframe at t = end) were silently dropped; the last
   segment's leaf now carries them (SPEC 6). Files that round-tripped before decode identically.
 - `upa decode` without arguments prints usage instead of panicking.
+- ADM `chna` / `axml` parsing: a track format ID starting with `AT_` whose bytes 3..11 split a multi-byte UTF-8 character (possible with malformed or non-UTF-8 ADM metadata, via lossy UTF-8 decoding) made `parse_adm_descriptors` / `parse_adm_keyframes` panic on a char-boundary slice during encode of an ADM BWF input. The slice now uses `str::get`, which skips the fallback mapping instead of panicking; valid ASCII ADM IDs are unaffected. Found by the v2.4 parser fuzz pass (`tests/fuzz_v24_parsers.rs`).
+- WAV reader (`wav::read_info` / `PcmReader::read_seg`), used by `upa encode` and `--manifest` assembly: malformed input WAVs could panic instead of failing cleanly. (1) A `fmt ` chunk declaring fewer than 16 bytes while the file continued indexed past the bytes read. (2) A `fmt ` chunk with block align smaller than channels x bytes-per-sample made `read_seg` index past its buffer (5 panics in 50,000 manifest mutations). (3) A zero block align would divide by zero. Such headers are now rejected with an error (`invalid WAV fmt chunk ...`); valid WAV/RF64/BW64 files always have block align = channels x bytes-per-sample (or larger) and are unaffected. Found by the v2.4 parser fuzz pass.
 
 ### Encoder
 - New ultra preset (`-p ultra`, Level::Ultra, FFI level 3; SPEC 9.5): one ~1 s-segment plan, LMS cascades <= 512 taps, two-partner
