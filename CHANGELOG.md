@@ -77,6 +77,11 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   (-3.5 %, 9-rep tiebreaker), @1t flat; #100 default flat. AVX-512 restore_w / restore_jx variants and 32-tap AVX-512 LMS were tried
   and dropped (7-16 % regressions from ZMM transition cost). 5-way MD5 parity (x86, x86 new, ARM NEON, ARM scalar, ARM NEON without
   undo2/3) across all 6 probe files.
+- AVX-512BW + VNNI long-stage LMS decode kernel (`undo3_avx512_vnni<MAC>`, decoder-only, bit-exact; `UPA_NO_VNNI=1` falls back to
+  `undo3_avx512`): extends VNNI `vpdpwssd` + 4-way accumulators + const-generic MAC specialisation to 1024/2048-tap stages (`max`
+  decode). Idle 5-rep interleaved A/B vs 77540f2 (medians, all MD5 OK): t004 max @1t 1.953 -> 1.839 s (-5.8 %) / @8t 0.425 -> 0.386 s
+  (-9.2 %); t061 max @1t 0.701 -> 0.641 s (-8.6 %); t073 max @1t 0.620 -> 0.562 s (-9.3 %); t094 max @1t 2.112 -> 1.989 s (-5.8 %) /
+  @8t 0.460 -> 0.452 s (-1.7 %); t100 max @1t 9.369 -> 8.694 s (-7.2 %) / @8t 1.409 -> 1.333 s (-5.4 %).
 
 ### CLI
 - ADM BWF and channel descriptors (SPEC 9.6): `upa encode` keeps `bext` / `chna` / `axml` byte-exact (static blob key `upa_adm`), maps

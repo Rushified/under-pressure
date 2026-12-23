@@ -543,6 +543,107 @@ mod small {
         _mm256_storeu_si256(wp.add(l + 16) as *mut __m256i, wv_hi);
         *wp.add(taps - 1) = wl;
     }
+    /// v2.4: AVX-512BW + VNNI long-stage decode (1024/2048 taps, memory chunks + register last 32 taps, 4-way accumulators).
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl", enable = "avx512vnni")]
+    pub unsafe fn undo3_avx512_vnni<const MAC: bool>(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
+        let n = inp.len(); if n == 0 { return; }
+        let (out, h, a) = (&mut out[..n], &mut h[..taps + n], &mut a[..taps + n]); let w = &mut w[..taps];
+        let (hp, ap, wp) = (h.as_mut_ptr(), a.as_mut_ptr(), w.as_mut_ptr());
+        let nb = taps / 32 - 1; let l = nb * 32;
+        let mut wv_lo = _mm256_loadu_si256(wp.add(l) as *const __m256i);
+        let mut wv_hi = _mm256_loadu_si256(wp.add(l + 16) as *const __m256i);
+        let mut av_lo = _mm256_loadu_si256(ap.add(l) as *const __m256i);
+        let mut av_hi = _mm256_loadu_si256(ap.add(l + 16) as *const __m256i);
+        let mut hv_lo = _mm256_loadu_si256(hp.add(1 + l) as *const __m256i);
+        let mut hv_hi = _mm256_loadu_si256(hp.add(1 + l + 16) as *const __m256i);
+        let mut acc = {
+            let mut sz = _mm512_setzero_si512();
+            for j in 0..nb { sz = _mm512_dpwssd_epi32(sz, _mm512_loadu_si512(wp.add(32 * j) as *const _), _mm512_loadu_si512(hp.add(32 * j) as *const _)); }
+            let sl = _mm256_add_epi32(_mm256_madd_epi16(wv_lo, _mm256_loadu_si256(hp.add(l) as *const __m256i)),
+                                      _mm256_madd_epi16(wv_hi, _mm256_loadu_si256(hp.add(l + 16) as *const __m256i)));
+            hsum256(_mm256_add_epi32(_mm256_add_epi32(_mm512_castsi512_si256(sz), _mm512_extracti64x4_epi64::<1>(sz)), sl))
+        };
+        let mut wl = *wp.add(taps - 1); let mut pa = *ap.add(taps - 1);
+        for i in 0..n {
+            let e = *inp.get_unchecked(i); let s = sgn(e);
+            let (mut d0, mut d1, mut d2, mut d3) = (_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512());
+            if s > 0 {
+                let mut j = 0;
+                while j + 4 <= nb {
+                    let (p0, p1, p2, p3) = (wp.add(32 * j) as *mut _, wp.add(32 * (j + 1)) as *mut _, wp.add(32 * (j + 2)) as *mut _, wp.add(32 * (j + 3)) as *mut _);
+                    let nw0 = _mm512_add_epi16(_mm512_loadu_si512(p0), _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    let nw1 = _mm512_add_epi16(_mm512_loadu_si512(p1), _mm512_loadu_si512(ap.add(i + 32 * (j + 1)) as *const _));
+                    let nw2 = _mm512_add_epi16(_mm512_loadu_si512(p2), _mm512_loadu_si512(ap.add(i + 32 * (j + 2)) as *const _));
+                    let nw3 = _mm512_add_epi16(_mm512_loadu_si512(p3), _mm512_loadu_si512(ap.add(i + 32 * (j + 3)) as *const _));
+                    _mm512_storeu_si512(p0, nw0); _mm512_storeu_si512(p1, nw1); _mm512_storeu_si512(p2, nw2); _mm512_storeu_si512(p3, nw3);
+                    d0 = _mm512_dpwssd_epi32(d0, nw0, _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    d1 = _mm512_dpwssd_epi32(d1, nw1, _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 1)) as *const _));
+                    d2 = _mm512_dpwssd_epi32(d2, nw2, _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 2)) as *const _));
+                    d3 = _mm512_dpwssd_epi32(d3, nw3, _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 3)) as *const _));
+                    j += 4;
+                }
+                while j < nb {
+                    let p = wp.add(32 * j) as *mut _;
+                    let nw = _mm512_add_epi16(_mm512_loadu_si512(p), _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    _mm512_storeu_si512(p, nw);
+                    d0 = _mm512_dpwssd_epi32(d0, nw, _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    j += 1;
+                }
+                wv_lo = _mm256_add_epi16(wv_lo, av_lo); wv_hi = _mm256_add_epi16(wv_hi, av_hi); wl = wl.wrapping_add(pa);
+            } else if s < 0 {
+                let mut j = 0;
+                while j + 4 <= nb {
+                    let (p0, p1, p2, p3) = (wp.add(32 * j) as *mut _, wp.add(32 * (j + 1)) as *mut _, wp.add(32 * (j + 2)) as *mut _, wp.add(32 * (j + 3)) as *mut _);
+                    let nw0 = _mm512_sub_epi16(_mm512_loadu_si512(p0), _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    let nw1 = _mm512_sub_epi16(_mm512_loadu_si512(p1), _mm512_loadu_si512(ap.add(i + 32 * (j + 1)) as *const _));
+                    let nw2 = _mm512_sub_epi16(_mm512_loadu_si512(p2), _mm512_loadu_si512(ap.add(i + 32 * (j + 2)) as *const _));
+                    let nw3 = _mm512_sub_epi16(_mm512_loadu_si512(p3), _mm512_loadu_si512(ap.add(i + 32 * (j + 3)) as *const _));
+                    _mm512_storeu_si512(p0, nw0); _mm512_storeu_si512(p1, nw1); _mm512_storeu_si512(p2, nw2); _mm512_storeu_si512(p3, nw3);
+                    d0 = _mm512_dpwssd_epi32(d0, nw0, _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    d1 = _mm512_dpwssd_epi32(d1, nw1, _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 1)) as *const _));
+                    d2 = _mm512_dpwssd_epi32(d2, nw2, _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 2)) as *const _));
+                    d3 = _mm512_dpwssd_epi32(d3, nw3, _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 3)) as *const _));
+                    j += 4;
+                }
+                while j < nb {
+                    let p = wp.add(32 * j) as *mut _;
+                    let nw = _mm512_sub_epi16(_mm512_loadu_si512(p), _mm512_loadu_si512(ap.add(i + 32 * j) as *const _));
+                    _mm512_storeu_si512(p, nw);
+                    d0 = _mm512_dpwssd_epi32(d0, nw, _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    j += 1;
+                }
+                wv_lo = _mm256_sub_epi16(wv_lo, av_lo); wv_hi = _mm256_sub_epi16(wv_hi, av_hi); wl = wl.wrapping_sub(pa);
+            } else {
+                let mut j = 0;
+                while j + 4 <= nb {
+                    d0 = _mm512_dpwssd_epi32(d0, _mm512_loadu_si512(wp.add(32 * j) as *const _), _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    d1 = _mm512_dpwssd_epi32(d1, _mm512_loadu_si512(wp.add(32 * (j + 1)) as *const _), _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 1)) as *const _));
+                    d2 = _mm512_dpwssd_epi32(d2, _mm512_loadu_si512(wp.add(32 * (j + 2)) as *const _), _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 2)) as *const _));
+                    d3 = _mm512_dpwssd_epi32(d3, _mm512_loadu_si512(wp.add(32 * (j + 3)) as *const _), _mm512_loadu_si512(hp.add(i + 1 + 32 * (j + 3)) as *const _));
+                    j += 4;
+                }
+                while j < nb {
+                    d0 = _mm512_dpwssd_epi32(d0, _mm512_loadu_si512(wp.add(32 * j) as *const _), _mm512_loadu_si512(hp.add(i + 1 + 32 * j) as *const _));
+                    j += 1;
+                }
+            }
+            let dz = _mm512_add_epi32(_mm512_add_epi32(d0, d1), _mm512_add_epi32(d2, d3));
+            let dl = _mm256_add_epi32(_mm256_madd_epi16(wv_lo, hv_lo), _mm256_madd_epi16(wv_hi, hv_hi));
+            let vpart = hsum256(_mm256_add_epi32(_mm256_add_epi32(_mm512_castsi512_si256(dz), _mm512_extracti64x4_epi64::<1>(dz)), dl));
+            let x = e.wrapping_add((acc >> sh) as i64);
+            *out.get_unchecked_mut(i) = x;
+            let hx = sat(x); let anew = if !MAC { sgn(x) * mu } else { mac_delta(x, avg, mu.wrapping_neg()) };
+            *hp.add(i + taps) = hx; *ap.add(i + taps) = anew;
+            acc = vpart.wrapping_add(wl as i32 * hx as i32);
+            if MAC { let j = i + taps; pa >>= 1; *ap.add(j - 1) >>= 1; *ap.add(j - 2) >>= 1; *ap.add(j - 8) >>= 1; av_hi = halve_8_14(av_hi); }
+            av_lo = slide(av_lo, av_hi); av_hi = slide_top(av_hi, pa);
+            hv_lo = slide(hv_lo, hv_hi); hv_hi = slide_top(hv_hi, hx);
+            pa = anew;
+        }
+        _mm256_storeu_si256(wp.add(l) as *mut __m256i, wv_lo);
+        _mm256_storeu_si256(wp.add(l + 16) as *mut __m256i, wv_hi);
+        *wp.add(taps - 1) = wl;
+    }
     /// v2.4 P3: AVX-512BW long-stage decode (1024/2048 taps, memory chunks + register last 32 taps).
     #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
     pub unsafe fn undo3_avx512(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, w: &mut [i16], h: &mut [i16], a: &mut [i16], avg: &mut i64) {
@@ -651,6 +752,7 @@ fn run(inp: &[i64], out: &mut [i64], taps: usize, sh: u32, mu: i16, undo: bool, 
                 512 if undo && use_vnni && use_u2 => { unsafe { if mu < 0 { small::undo3_avx512_reg_vnni::<15, true>(inp, out, sh, mu, w, h, a, avg) } else { small::undo3_avx512_reg_vnni::<15, false>(inp, out, sh, mu, w, h, a, avg) } }; return; }
                 256 if undo && use_512 && use_u2 => { unsafe { small::undo3_avx512_reg::<7>(inp, out, sh, mu, w, h, a, avg) }; return; }
                 512 if undo && use_512 && use_u2 => { unsafe { small::undo3_avx512_reg::<15>(inp, out, sh, mu, w, h, a, avg) }; return; }
+                k if k >= 64 && k % 32 == 0 && undo && use_vnni && use_u2 => { unsafe { if mu < 0 { small::undo3_avx512_vnni::<true>(inp, out, taps, sh, mu, w, h, a, avg) } else { small::undo3_avx512_vnni::<false>(inp, out, taps, sh, mu, w, h, a, avg) } }; return; }
                 k if k >= 64 && k % 32 == 0 && undo && use_512 && use_u2 => { unsafe { small::undo3_avx512(inp, out, taps, sh, mu, w, h, a, avg) }; return; }
                 k if k >= 48 && k % 16 == 0 && undo && use_u2 => { unsafe { small::undo3_avx2(inp, out, taps, sh, mu, w, h, a, avg) }; return; }
                 8 if undo => { unsafe { small::undo_reg8(inp, out, sh, mu, w, h, a, avg) }; return; }
