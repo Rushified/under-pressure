@@ -193,6 +193,12 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
   so `max` never trails its previous result. Stereo input and the `fast`/`default` presets are unchanged. `UPA_NO_LONGSEG=1` disables the extra plans.
   This is an encoder-only change: **the format is unchanged** (only `frames_per_seg` in the header may be larger, which existing decoders already read).
   Measured on the fast subset at `max`: mono #79 −0.028, #82 −0.722 points; 5.1 #94 −0.092 points.
+* Encoder (not normative, v2.4 refinement): **multichannel float32** input (float32 and channels > 2) no longer adds these five
+  long / whole-file segment plans at `max` or `ultra`. On 7.2.4 #100 (13 ch f32) the long-segment plans never won: they came out
+  0.8–2.9 MB larger than the winning 20 ms × 50 plan and each used 2.5–2.7 GB RSS. Skipping them leaves the output byte-identical:
+  #100 excerpt (30 s) `max` encode 214.98 → 72.94 s (−66 %), peak RSS 7,217.7 → 436.9 MB (−94 %); `ultra` 243.54 → 84.72 s (−65 %),
+  4,789.0 → 555.1 MB (−88 %); both 132,959,982 B (44.391 %) before and after, bit-exact. Mono and integer multichannel input keep the
+  long-segment plans (t079, t082, t094 and leadme128 unchanged). `UPA_LONGSEG_FLOAT=1` restores the old plans for multichannel float32.
   Decode note: longer segments mean fewer independently decodable segments, so multithreaded decode can be slower (e.g. a whole-file segment).
 
 
@@ -285,7 +291,8 @@ JX as max, and partner entries with a second partner (9.4) when least squares on
 (UPA_PARTNER2 overrides; the pre-screen reuses the O(N^2) Gram terms of 9.4, a small cost next to coding). Files with 16-63 channels (ULTRA_COMPACT_MIN_CH = 16) run 2 bounded-RAM plans (the 1 s ultra plan <= 512 taps and a 10 s-segment
 full-preset plan, both with two-partner search; no whole-file 4 GB plans) and keep the smallest. Files with 3-15 channels run the
 ultra plan next to the max plans (which keep single partners) and keep the smallest file, so size <= max; mono and stereo use the
-max plans. Multichannel float32 follows the same channel-count rules (>= 64 / 16-63 / 3-15). Long-segment batching (seg >= 200k samples)
+max plans. Multichannel float32 follows the same channel-count rules (>= 64 / 16-63 / 3-15). Since the v2.4 refinement, multichannel float32 (float32, > 2 ch) no longer tries the five R9 long-segment
+plans among the competing max plans (SPEC 8.6; `UPA_LONGSEG_FLOAT=1` restores them); on 7.2.4 #100 this leaves output byte-identical. Long-segment batching (seg >= 200k samples)
 caps batch depth to 2*threads and 256 MB so 16/32-ch encodes stay under ~620 MB RSS (down from 3.0-4.2 GB).
 Measured 16/32-ch ultra scaling (2 bounded plans, 8t, bit-exact): int24 16ch 37.427 % (36.8 s, 487 MB, dec 4.34/1.06 s vs old 131.5 s / 2.97 GB);
 int24 32ch 38.058 % (50.9 s, 619 MB, dec 9.74/2.02 s vs old 248.9 s / 4.23 GB / 3.45 s @8t); f32 16ch 43.351 % (18.9 s, 481 MB, dec 1.35/0.23 s);

@@ -260,7 +260,10 @@ impl EncodeOptions {
             Level::Max | Level::Ultra => { let mut v = if float && nch > 2 { vec![mk(short, all.clone(), 2), mk(long, all.clone(), 2)] } else { vec![mk(long, all.clone(), 2), mk(long24, all.clone(), 2), mk(mid, all.clone(), 2), mk(short, all.clone(), 2)] };
                 // R9: mono and multichannel (not stereo) add long / whole-file segment plans: chains adapt further; smallest plan wins.
                 // UPA_NO_LONGSEG=1 disables them. Encoder-only change, the format is unchanged.
-                if (nch == 1 || nch > 2) && std::env::var_os("UPA_NO_LONGSEG").is_none() { for g in [(long.0, 60u32), (long.0, 4000), (short.0, 500), (short.0, 30000), (mid.0, 700)] { v.push(mk(g, all.clone(), 2)); } }
+                // v2.4 refinement: multichannel float32 (> 2 ch) does not add the long / whole-file segment plans: on 7.2.4 #100
+                // they lost to the 20 ms x 50 plan and each cost 2.5-2.7 GB RSS (max peak 7.3 GB). UPA_LONGSEG_FLOAT=1 restores them.
+                let skip_float_mc = float && nch > 2 && std::env::var_os("UPA_LONGSEG_FLOAT").is_none();
+                if (nch == 1 || nch > 2) && !skip_float_mc && std::env::var_os("UPA_NO_LONGSEG").is_none() { for g in [(long.0, 60u32), (long.0, 4000), (short.0, 500), (short.0, 30000), (mid.0, 700)] { v.push(mk(g, all.clone(), 2)); } }
                 v },
         }
     }

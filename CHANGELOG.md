@@ -37,6 +37,11 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   424,373,007 B (47.228 %, was 47.785 %).
 - max plans run under a memory budget (UPA_MEM_MB; default 80% of MemAvailable). A plan starts only when its estimated working set fits
   next to the running ones; bytes are unchanged. Plans keep the v2.3.1 thread split, so a machine with enough RAM runs the same schedule.
+- Multichannel float32 long-segment plan pruning (SPEC 8.6 / 9.5): at `max` and `ultra`, float32 input with > 2 channels no longer tries
+  the five R9 long / whole-file segment plans (they lost to the 20 ms x 50 plan on 7.2.4 #100 and each cost 2.5-2.7 GB RSS).
+  Encoder-only, format unchanged; `UPA_LONGSEG_FLOAT=1` restores them. #100 excerpt (30 s, 8t): max encode 214.98 -> 72.94 s (-66 %),
+  peak RSS 7,217.7 -> 436.9 MB (-94 %); ultra 243.54 -> 84.72 s (-65 %), 4,789.0 -> 555.1 MB (-88 %); both 132,959,982 B (44.391 %)
+  before and after, 0 bytes compression loss, bit-exact. Mono (t079, t082), 5.1 int (t094) and leadme128 (default, ultra) byte-identical.
 
 ### Decoder speed (bit-exact; no format change)
 - AVX2 LMS decode kernels: 8/16/32-tap stages keep weights and the a/h windows in registers (sliding one lane per sample) and take the
