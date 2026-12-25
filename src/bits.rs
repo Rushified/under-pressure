@@ -18,7 +18,7 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn get(&mut self, bits: u32) -> Result<u64> {
         if bits == 0 { return Ok(0); }
-        if bits > 32 { let lo = self.get(32)?; let hi = self.get(bits - 32)?; return Ok(lo | (hi << 32)); }
+        if bits > 56 { let lo = self.get(32)?; let hi = self.get(bits - 32)?; return Ok(lo | (hi << 32)); } // v2.4 P3: one refill serves up to 56 bits
         if self.n < bits {
             // v1.2.1 decode speed: bulk refill from one unaligned 8-byte load. Bits above the new count are the exact bytes that
             // follow, so OR-ing them again on the next refill is idempotent; the byte-wise path below keeps the overrun error.
@@ -31,6 +31,25 @@ impl<'a> BitReader<'a> {
                     self.acc |= (b as u64) << self.n; self.n += 8; self.pos += 1;
                 }
             }
+        }
+        let v = self.acc & ((1u64 << bits) - 1); self.acc >>= bits; self.n -= bits; Ok(v)
+    }
+    #[cold] #[inline(never)]
+    fn refill_slow(&mut self, bits: u32) -> Result<()> {
+        while self.n < bits {
+            let b = *self.d.get(self.pos).ok_or_else(|| UpaError("bitstream overrun".into()))?;
+            self.acc |= (b as u64) << self.n; self.n += 8; self.pos += 1;
+        }
+        Ok(())
+    }
+    /// v2.4 P3: fast inline bit read for bits <= 56 (cold byte-wise tail out of line so hot loops inline cleanly).
+    #[inline(always)]
+    pub fn get_le56(&mut self, bits: u32) -> Result<u64> {
+        if self.n < bits {
+            if self.pos + 8 <= self.d.len() {
+                let w = u64::from_le_bytes(unsafe { std::ptr::read_unaligned(self.d.as_ptr().add(self.pos) as *const [u8; 8]) });
+                self.acc |= w << self.n; let take = (63 - self.n) >> 3; self.pos += take as usize; self.n += take << 3;
+            } else { self.refill_slow(bits)?; }
         }
         let v = self.acc & ((1u64 << bits) - 1); self.acc >>= bits; self.n -= bits; Ok(v)
     }
