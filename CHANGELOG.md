@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.4.0-dev] - unreleased (branch v2.4-dev)
+## [2.4.0] - 2026-12-24
 
 Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
 
@@ -95,7 +95,27 @@ Profile 0x05 when root-solve is used; the decoder reads profiles 0x01-0x05.
   (`-p fast` == default). The library `Level::Fast` and FFI level 0 are unchanged for existing callers (deprecated).
 - `--channels` accepts group / preset names (e.g. `--channels strings,root`).
 
-## [2.3.1] - unreleased
+
+### CLI presets
+- The v2.4 CLI preset lineup is `default`, `max` and `ultra` (`--level` or `-p`); `fast` remains accepted as an alias for `default`.
+
+### Benchmark: 100-track full-length gauntlet (v2.4.0, commit 8dbf0b8)
+See `bench/100_track_full_benchmark_v2.4.md` and `.csv`. Weighted % of PCM; floor = best real result per track among v2.4 and all earlier listed results (53.526% over all 100 tracks; 54.115% over the 99 FLAC-compatible tracks).
+
+| Config | Weighted % | Gap to floor (pp) | vs v2.3.1 same preset | vs WavPack -hhx6 | vs FLAC -8ep (99 tracks) |
+|---|---:|---:|---:|---:|---:|
+| v2.4 default | 53.971 | +0.445 | -0.483 | -1.661 | -1.930 |
+| v2.4 max | 53.526 | +0.000 | -0.482 | -2.106 | -2.398 |
+| v2.4 ultra | 53.526 | +0.000 | -0.482 (vs v2.3.1 max) | -2.106 | -2.398 |
+
+- `max` and `ultra` are smaller than WavPack -hhx6 on 100/100 tracks and smaller than FLAC -8ep on 99/99. `default` is smaller than WavPack on 87/100 (the 13 losses are all 24-bit stereo) and smaller than FLAC on 97/99 (#1 +0.047 pp, #27 +0.010 pp).
+- v2.4 improves on v2.3.1 only on multichannel tracks #94 (-0.193 pp), #95 (-6.061 pp) and #100 7.2.4 (-4.850 pp); mono and stereo tracks #1-#87 are unchanged. `ultra` output is byte-identical to `max` on all 100 tracks of this corpus (its advantage appears above 12 channels, e.g. 128-channel files).
+- 300/300 track x preset runs are bit-exact (`upa verify` and decoded-PCM MD5).
+- Decode speed (median per-track x real time): `default` 635.0x at 8 threads / 171.2x at 1 thread; `max` 396.4x / 93.7x. At 8 threads v2.4 is faster than v2.3.1 on 100/100 tracks (median per-track ratio 2.68x for `default`, 2.14x for `max`), but v2.3.1 was timed at 4 threads with 2 parallel jobs, so this is not strictly apples-to-apples.
+- v2.4 does not lead on decode speed overall: at 8 threads WavPack -hhx6 has a median of 871.7x, and v2.4 `default` is faster than it on 18/100 tracks and `max` on 9/100. v2.4 does decode faster than WavPack -hhx6 on 5.1 surround (`default` 325.4x vs 157.7x, faster on 12/12; `max` 177.6x vs 157.7x, faster on 7/12) and on #100 7.2.4 (`default` 39.5x and `max` 22.8x vs 21.7x). At 1 thread v2.4 is slower than FLAC -8ep on 99/99 tracks (`default` median ratio 0.29, `max` 0.16).
+- Peak encode RAM: `default` 628 MB, `max` 6,799 MB (#93), `ultra` 9,100 MB (#98).
+
+## [2.3.1] - 2026-12-17
 
 Profile 0x04 (unreleased until now). The decoder still reads profiles 0x01-0x03.
 

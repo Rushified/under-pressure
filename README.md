@@ -2,7 +2,7 @@
 
 **Original lossless hi-res & 360° spatial audio compression format — Rust/C codec library, streaming C ABI, and live WebAssembly player.**
 
-[▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v2.3.1 · [Release v2.3.1](https://github.com/Rushified/under-pressure/releases/tag/v2.3.1) · [100-track benchmark](bench/100_track_full_benchmark_v2.3.1.md) · [Reproduce the benchmark](bench/reproduce/REPRODUCING.md)
+[▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v2.4.0 · [Release v2.4.0](https://github.com/Rushified/under-pressure/releases/tag/v2.4.0) · [100-track benchmark](bench/100_track_full_benchmark_v2.4.md) · [Reproduce the benchmark](bench/reproduce/REPRODUCING.md)
 
 `libunderpressure` is the reference encoder/decoder. Every sample is restored **bit-exact** (16-bit or 24-bit integer, or 32-bit float), and per-segment checksums are verified on every decode.
 
@@ -30,123 +30,104 @@ Codec profile 0x02 (v1.1): per (branch, 1 s segment) **stateful chains** (frame 
 
 Every level writes the same bitstream and decodes with the same decoder; the level only bounds what the encoder searches (and therefore how much decode work a file can ask for). 32-bit float stems always use the short cascades 1, 2, 3, 5. `UPA_ST_PRESETS=1,2,…` (env) or `EncodeOptions::lms_presets` override the preset list; `--frame-ms` / `--seg-frames` still override the frame geometry.
 
-## Benchmarks: v2.3.1 on the 100-track full-length gauntlet
+### v2.4 presets and features
 
-Full-length inputs of the v2 100-track gauntlet (identical PCM sizes, channels and sample rates). Weighted % = sum(compressed)/sum(PCM). The floor is the best real result per track among all listed codecs and versions, because no estimator lower bound exists for the full-length tracks; where v2.3.1 max is itself the best, its gap is 0.000. Speed is the median per-track multiple of real time; v2.3.1 and v1.3.1 ran at 4 threads, the original v1.2.1 run at 8 threads, so speeds are indicative only. All 300 v2.3.1 encodes (100 tracks x 3 presets) and all 300 v1.3.1 encodes pass `upa verify` bit-exact plus PCM MD5. #93 max (24-bit 5.1) was OOM-killed while encoding alongside another job; it was re-run alone with 4 threads and passed both checks (peak RSS about 7.78 GB). Full per-track data: `bench/100_track_full_benchmark_v2.3.1.csv`; details in `bench/100_track_full_benchmark_v2.3.1.md`. To repeat the benchmark yourself, see [`bench/reproduce/REPRODUCING.md`](bench/reproduce/REPRODUCING.md).
+Since v2.4 the CLI preset lineup is **`default`**, **`max`** and **`ultra`** (`--level` or `-p`). `--level fast` is still accepted and means `default`; the library `Level::Fast` and C level 0 are unchanged for existing callers (deprecated).
 
-### Overall
+| Preset | CLI | Rust | C level | Role |
+|---|---|---|---|---|
+| **Default** | `--level default` (or omitted) | `Level::Default` | 1 | All-rounder; fastest decode of the three |
+| **Max** | `--level max` | `Level::Max` | 2 | Smallest files on this 100-track corpus; tries several encoder plans and keeps the smallest |
+| **Ultra** | `--level ultra` | `Level::Ultra` | 3 | Aimed at high channel counts (up to 128 channels tested): bounded plans, LMS cascades of at most 512 taps, two-partner prediction. Never larger than `max`; on the 100-track corpus (at most 13 channels) its output is byte-identical to `max` |
 
-Floor: **53.860%**
+- **Profile 0x05** (SPEC section 9): root-solved Level 2 channels, including the joint 2x2 root-solve, and partner-predicted channels (one or two partners, integer or float32). A 2.4 encoder writes 0x05 only when a file uses one of these tools; otherwise it writes 0x04. The 2.4 decoder reads profiles 0x01-0x05; 2.3.1 decoders cannot read 0x05 files.
+- **ADM BWF**: `bext`, `chna` and `axml` chunks are kept byte-exact, `chna`/`axml` become a per-channel descriptor table (`upa_channels`: name, role, hierarchical group) with group presets, and ADM `audioBlockFormat` position/gain keyframes become Level 3 spatial object series. `upa decode`/`verify --channels` accept channel names and group names; `upa info` lists descriptors and ADM chunk sizes.
+- **Stem and render bundling**: `upa encode --manifest <manifest.json> <out.upa>` and `--render <name>:<wav>` pack stems of different lengths and derived renders into one `.upa`; `upa decode <in.upa> --manifest-out <dir>` extracts each WAV bit-exact at its original frame count.
+- **128 channels**: the format allows up to 4096 channels; v2.4 was exercised on 128-channel files, where `ultra` is the intended preset (leadme128 60 s: `max` 40.907% -> `ultra` 40.334%, encode 2977 s -> about 80 s).
+- **Memory budget**: `max` plans start only when their estimated working set fits the budget (`UPA_MEM_MB`, default 80% of available memory); output bytes are unchanged.
+## Benchmarks: v2.4 on the 100-track full-length gauntlet
 
-| Config | Tracks | Weighted % | Gap to floor (pp) | Median enc xRT | Median dec xRT |
-|---|---:|---:|---:|---:|---:|
-| UPA v2.3.1 fast | 100 | 54.482 | +0.622 | 18.6 | 230 |
-| UPA v2.3.1 default | 100 | 54.454 | +0.594 | 21.2 | 234 |
-| UPA v2.3.1 max | 100 | 54.008 | +0.148 | 1.6 | 188 |
-| UPA v1.3.1 fast | 100 | 56.869 | +3.009 | 183.8 | 553 |
-| UPA v1.3.1 default | 100 | 55.702 | +1.842 | 52.5 | 371 |
-| UPA v1.3.1 max | 100 | 55.522 | +1.662 | 11.2 | 295 |
-| UPA v1.2.1 fast | 100 | 56.404 | +2.544 | — | 575 |
-| UPA v1.2.1 default | 100 | 56.376 | +2.516 | — | 557 |
-| UPA v1.2.1 max | 100 | 55.877 | +2.017 | — | 449 |
-| FLAC -8 | 99 | 56.577 | +2.423 | — | — |
-| FLAC -8 -e -p | 99 | 56.513 | +2.360 | — | — |
-| WavPack -hhx6 | 100 | 55.632 | +1.772 | — | — |
+Full-length inputs of the v2 100-track gauntlet (identical PCM sizes, channels and sample rates). Weighted % = sum(compressed)/sum(PCM). The floor is the best real result per track among v2.4 `default`/`max`/`ultra` and all earlier listed results (v2.3.1, v1.3.1, v1.2.1, FLAC, WavPack -hhx6), because no estimator lower bound exists for the full-length tracks; where v2.4 `max` is itself the best, its gap is 0.000. Deltas are percentage points of PCM; negative means smaller. All 300 v2.4 runs (100 tracks x `default`, `max`, `ultra`) pass `upa verify` bit-exact plus decoded-PCM MD5. `ultra` output is byte-identical to `max` on all 100 tracks of this corpus; its advantage shows above 12 channels (for example 128-channel files, see SPEC 9.5). Full per-track data: [`bench/100_track_full_benchmark_v2.4.csv`](bench/100_track_full_benchmark_v2.4.csv); details: [`bench/100_track_full_benchmark_v2.4.md`](bench/100_track_full_benchmark_v2.4.md). Previous release: [`bench/100_track_full_benchmark_v2.3.1.md`](bench/100_track_full_benchmark_v2.3.1.md); the input files can be rebuilt with [`bench/reproduce/REPRODUCING.md`](bench/reproduce/REPRODUCING.md).
+
+**Summary.** At `max`/`ultra`, v2.4 is smaller than WavPack `-hhx6` on **100/100** tracks and smaller than FLAC `-8 -e -p` on **99/99** tracks. `default` is smaller than WavPack on 87/100 (all 13 losses are 24-bit stereo) and smaller than FLAC on 97/99 (#1 and #27). Compared with v2.3.1, the gains are on multichannel tracks only: #94 (-0.193 pp), #95 (-6.061 pp) and #100 7.2.4 (-4.850 pp); mono and stereo (#1-#87) are unchanged, with no regressions. `max` saved 50.6 MB versus v2.3.1 `max` and 221.3 MB versus WavPack `-hhx6`.
+
+**Decode speed is not an overall lead.** Median per-track decode speed at 8 threads: v2.4 `default` 635.0x real time, `max` 396.4x, `ultra` 391.1x, versus WavPack `-hhx6` (8 threads) 871.7x. v2.4 `default` decodes faster than WavPack on 18/100 tracks and `max` on 9/100. v2.4 does decode faster than WavPack on 5.1 surround (`default` 325.4x vs 157.7x, faster on 12/12; `max` 177.6x vs 157.7x, faster on 7/12) and on #100 7.2.4 (`default` 39.5x and `max` 22.8x vs 21.7x), but trails WavPack on stereo and mono. At 1 thread, v2.4 (`default` 171.2x, `max` 93.7x) is slower than FLAC `-8 -e -p` (587.7x) on 99/99 tracks. Versus v2.3.1, 8-thread decode is faster on 100/100 tracks, with a median per-track ratio of 2.68x (`default`) and 2.14x (`max`); v2.3.1 was timed at 4 threads with 2 parallel jobs, so that comparison is indicative only.
+
+### Overall (100 tracks)
+
+Floor: **53.526%**
+
+| Config | Tracks | Weighted % | Gap to floor (pp) | vs v2.3.1 same preset (pp) | vs WavPack -hhx6 (pp) | vs FLAC -8ep (pp) | Median dec xRT @8t | Median dec xRT @1t |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| UPA v2.4 default | 100 | 53.971 | +0.445 | -0.483 | -1.661 | -1.930 | 635.0 | 171.2 |
+| UPA v2.4 max | 100 | **53.526** | **+0.000** | -0.482 | -2.106 | -2.398 | 396.4 | 93.7 |
+| UPA v2.4 ultra | 100 | **53.526** | **+0.000** | -0.482 (vs max) | -2.106 | -2.398 | 391.1 | 93.7 |
+| UPA v2.3.1 default | 100 | 54.454 | +0.928 | | | | | |
+| UPA v2.3.1 max | 100 | 54.008 | +0.482 | | | | | |
+| UPA v1.2.1 max | 100 | 55.877 | +2.351 | | | | | |
+| FLAC -8 -e -p | 99 | 56.513 | +2.398 | | | | | |
+| WavPack -hhx6 | 100 | 55.632 | +2.106 | | | | | |
 
 ### 24-bit stereo (40 tracks)
 
 Floor: **56.311%**
 
-| Config | Tracks | Weighted % | Gap to floor (pp) | Median enc xRT | Median dec xRT |
-|---|---:|---:|---:|---:|---:|
-| UPA v2.3.1 fast | 40 | 56.805 | +0.494 | 37.0 | 297 |
-| UPA v2.3.1 default | 40 | 56.727 | +0.417 | 32.0 | 218 |
-| UPA v2.3.1 max | 40 | 56.311 | +0.000 | 1.6 | 171 |
-| UPA v1.3.1 fast | 40 | 57.232 | +0.922 | 143.5 | 416 |
-| UPA v1.3.1 default | 40 | 56.593 | +0.282 | 43.8 | 235 |
-| UPA v1.3.1 max | 40 | 56.458 | +0.147 | 10.3 | 220 |
-| UPA v1.2.1 fast | 40 | 56.808 | +0.497 | — | 533 |
-| UPA v1.2.1 default | 40 | 56.788 | +0.477 | — | 504 |
-| UPA v1.2.1 max | 40 | 56.471 | +0.161 | — | 404 |
-| FLAC -8 | 40 | 57.462 | +1.152 | — | — |
-| FLAC -8 -e -p | 40 | 57.424 | +1.114 | — | — |
-| WavPack -hhx6 | 40 | 57.221 | +0.910 | — | — |
+| Config | Weighted % | Gap to floor (pp) | vs WavPack -hhx6 (pp) | vs FLAC -8ep (pp) |
+|---|---:|---:|---:|---:|
+| UPA v2.4 default | 56.727 | +0.417 | -0.493 | -0.697 |
+| UPA v2.4 max / ultra | 56.311 | +0.000 | -0.910 | -1.114 |
+| UPA v2.3.1 max | 56.311 | +0.000 | | |
+| FLAC -8 -e -p | 57.424 | +1.114 | | |
+| WavPack -hhx6 | 57.221 | +0.910 | | |
 
 ### Native 16-bit stereo (35 tracks)
 
 Floor: **55.566%**
 
-| Config | Tracks | Weighted % | Gap to floor (pp) | Median enc xRT | Median dec xRT |
-|---|---:|---:|---:|---:|---:|
-| UPA v2.3.1 fast | 35 | 55.772 | +0.206 | 17.1 | 227 |
-| UPA v2.3.1 default | 35 | 55.827 | +0.261 | 20.7 | 242 |
-| UPA v2.3.1 max | 35 | 55.566 | +0.000 | 1.7 | 218 |
-| UPA v1.3.1 fast | 35 | 59.795 | +4.228 | 199.2 | 642 |
-| UPA v1.3.1 default | 35 | 56.714 | +1.148 | 56.6 | 399 |
-| UPA v1.3.1 max | 35 | 56.407 | +0.841 | 11.8 | 330 |
-| UPA v1.2.1 fast | 35 | 59.224 | +3.658 | — | 641 |
-| UPA v1.2.1 default | 35 | 59.176 | +3.610 | — | 623 |
-| UPA v1.2.1 max | 35 | 58.117 | +2.551 | — | 500 |
-| FLAC -8 | 35 | 57.692 | +2.125 | — | — |
-| FLAC -8 -e -p | 35 | 57.629 | +2.062 | — | — |
-| WavPack -hhx6 | 35 | 56.760 | +1.194 | — | — |
+| Config | Weighted % | Gap to floor (pp) | vs WavPack -hhx6 (pp) | vs FLAC -8ep (pp) |
+|---|---:|---:|---:|---:|
+| UPA v2.4 default | 55.827 | +0.261 | -0.933 | -1.801 |
+| UPA v2.4 max / ultra | 55.566 | +0.000 | -1.194 | -2.062 |
+| UPA v2.3.1 max | 55.566 | +0.000 | | |
+| FLAC -8 -e -p | 57.629 | +2.062 | | |
+| WavPack -hhx6 | 56.760 | +1.194 | | |
 
 ### Mono (12 tracks)
 
 Floor: **37.259%**
 
-| Config | Tracks | Weighted % | Gap to floor (pp) | Median enc xRT | Median dec xRT |
-|---|---:|---:|---:|---:|---:|
-| UPA v2.3.1 fast | 12 | 37.461 | +0.202 | 60.9 | 301 |
-| UPA v2.3.1 default | 12 | 37.467 | +0.209 | 88.8 | 338 |
-| UPA v2.3.1 max | 12 | 37.259 | +0.000 | 8.9 | 183 |
-| UPA v1.3.1 fast | 12 | 41.824 | +4.566 | 404.0 | 1352 |
-| UPA v1.3.1 default | 12 | 40.500 | +3.242 | 156.3 | 801 |
-| UPA v1.3.1 max | 12 | 40.396 | +3.137 | 41.8 | 653 |
-| UPA v1.2.1 fast | 12 | 41.208 | +3.949 | — | 1347 |
-| UPA v1.2.1 default | 12 | 41.176 | +3.918 | — | 1259 |
-| UPA v1.2.1 max | 12 | 40.434 | +3.176 | — | 1012 |
-| FLAC -8 | 12 | 42.356 | +5.097 | — | — |
-| FLAC -8 -e -p | 12 | 42.178 | +4.919 | — | — |
-| WavPack -hhx6 | 12 | 42.384 | +5.126 | — | — |
+| Config | Weighted % | Gap to floor (pp) | vs WavPack -hhx6 (pp) | vs FLAC -8ep (pp) |
+|---|---:|---:|---:|---:|
+| UPA v2.4 default | 37.467 | +0.209 | -4.917 | -4.711 |
+| UPA v2.4 max / ultra | 37.259 | +0.000 | -5.126 | -4.919 |
+| UPA v2.3.1 max | 37.259 | +0.000 | | |
+| FLAC -8 -e -p | 42.178 | +4.919 | | |
+| WavPack -hhx6 | 42.384 | +5.126 | | |
 
 ### 5.1 surround (12 tracks)
 
-Floor: **47.348%**
+Floor: **47.128%**
 
-| Config | Tracks | Weighted % | Gap to floor (pp) | Median enc xRT | Median dec xRT |
+| Config | Weighted % | Gap to floor (pp) | vs v2.3.1 same preset (pp) | vs WavPack -hhx6 (pp) | vs FLAC -8ep (pp) |
 |---|---:|---:|---:|---:|---:|
-| UPA v2.3.1 fast | 12 | 48.424 | +1.076 | 5.6 | 76 |
-| UPA v2.3.1 default | 12 | 48.451 | +1.103 | 5.3 | 71 |
-| UPA v2.3.1 max | 12 | 47.551 | +0.203 | 0.0 | 51 |
-| UPA v1.3.1 fast | 12 | 53.551 | +6.203 | 70.4 | 188 |
-| UPA v1.3.1 default | 12 | 51.857 | +4.509 | 21.7 | 128 |
-| UPA v1.3.1 max | 12 | 51.533 | +4.185 | 5.8 | 99 |
-| UPA v1.2.1 fast | 12 | 52.839 | +5.491 | — | 208 |
-| UPA v1.2.1 default | 12 | 52.791 | +5.443 | — | 213 |
-| UPA v1.2.1 max | 12 | 51.835 | +4.487 | — | 174 |
-| FLAC -8 | 12 | 54.264 | +6.917 | — | — |
-| FLAC -8 -e -p | 12 | 54.124 | +6.777 | — | — |
-| WavPack -hhx6 | 12 | 53.284 | +5.936 | — | — |
+| UPA v2.4 default | 48.029 | +0.901 | -0.422 | -5.255 | -6.095 |
+| UPA v2.4 max / ultra | 47.128 | +0.000 | -0.422 | -6.156 | -6.996 |
+| UPA v2.3.1 max | 47.551 | +0.422 | | | |
+| FLAC -8 -e -p | 54.124 | +6.996 | | | |
+| WavPack -hhx6 | 53.284 | +6.156 | | | |
 
-### Ultra High Quality (7.2.4) (1 tracks)
+### Ultra High Quality (7.2.4, 32-bit float) (1 track, #100)
 
-Floor: **50.725%**
+Floor: **47.228%**
 
-| Config | Tracks | Weighted % | Gap to floor (pp) | Median enc xRT | Median dec xRT |
-|---|---:|---:|---:|---:|---:|
-| UPA v2.3.1 fast | 1 | 52.258 | +1.533 | 0.7 | 9 |
-| UPA v2.3.1 default | 1 | 52.286 | +1.561 | 0.9 | 20 |
-| UPA v2.3.1 max | 1 | 52.078 | +1.353 | 0.1 | 10 |
-| UPA v1.3.1 fast | 1 | 59.012 | +8.287 | 6.7 | 19 |
-| UPA v1.3.1 default | 1 | 58.974 | +8.249 | 2.8 | 17 |
-| UPA v1.3.1 max | 1 | 58.974 | +8.249 | 1.1 | 18 |
-| UPA v1.2.1 fast | 1 | 58.974 | +8.249 | — | 19 |
-| UPA v1.2.1 default | 1 | 58.974 | +8.249 | — | 23 |
-| UPA v1.2.1 max | 1 | 59.229 | +8.504 | — | 20 |
-| FLAC -8 | 0 | n/a | | | |
-| FLAC -8 -e -p | 0 | n/a | | | |
-| WavPack -hhx6 | 1 | 50.725 | +0.000 | — | — |
+| Config | Weighted % | Gap to floor (pp) | vs v2.3.1 same preset (pp) | vs WavPack -hhx6 (pp) |
+|---|---:|---:|---:|---:|
+| UPA v2.4 default | 47.426 | +0.198 | -4.860 | -3.299 |
+| UPA v2.4 max / ultra | 47.228 | +0.000 | -4.850 | -3.497 |
+| UPA v2.3.1 max | 52.078 | +4.850 | | |
+| WavPack -hhx6 | 50.725 | +3.497 | | |
+
+FLAC cannot encode #100 (13 channels, 32-bit float).
 
 ## Verified v1.2.1 benchmarks
 
@@ -233,7 +214,7 @@ gcc -Iinclude ctest/test.c target/release/libunderpressure.a -lpthread -ldl -lm 
 CLI:
 
 ```sh
-upa encode in.wav out.upa [--level|-p default|max]  (v2.4: fast = alias for default) [--root auto|downmix|pair:a,b] [--spatial in.spatial.json] [--preset "bed=0-7;objects=8-11"] [--threads N]
+upa encode in.wav out.upa [--level|-p default|max|ultra]   (fast = alias for default) [--root auto|downmix|pair:a,b] [--spatial in.spatial.json] [--preset "bed=0-7;objects=8-11"] [--threads N]
 upa decode in.upa out.wav --channels root|all|0-7|preset:bed
 upa verify in.wav in.upa [--channels root] [--spatial in.spatial.json]
 upa info in.upa
@@ -342,13 +323,13 @@ integrations/vlc/test/run_tests.sh
 
 ## Versioning (`A.B.C`)
 
-All components (codec crate, CLI, C headers, WASM build, Rust and C SDKs, FFmpeg/VLC integrations, DAW plugins, pkg-config/CMake packages) share one version, currently **2.3.1**:
+All components (codec crate, CLI, C headers, WASM build, Rust and C SDKs, FFmpeg/VLC integrations, DAW plugins, pkg-config/CMake packages) share one version, currently **2.4.0**:
 
 | Part | Meaning | Now |
 |---|---|---|
 | **A** | Primary build: core functionality and file layout | 2 |
-| **B** | Supporting build-outs and minor changes: major polish and refinements, added plugins / SDKs / compatibility | 3 |
-| **C** | Minor fixes and polishes: slight adjustments, bug fixes and other small items | 1 |
+| **B** | Supporting build-outs and minor changes: major polish and refinements, added plugins / SDKs / compatibility | 4 |
+| **C** | Minor fixes and polishes: slight adjustments, bug fixes and other small items | 0 |
 
 Wire-format and ABI contract numbers are versioned separately and only change when the contract does: container `UPA1` version 1, codec profiles `0x01` / `0x02`, `UPA_STREAMING_ABI 1`, `UPA_EXT_API_VERSION 1`. The "v1.0 / v1.1" labels in the development history below name codec revisions (profile 0x01 / 0x02), not release versions.
 

@@ -6,7 +6,7 @@ resolver = "2"
 members = ["rust", "c/native"]
 
 [workspace.package]
-version = "2.3.1"
+version = "2.4.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Rushified/under-pressure"

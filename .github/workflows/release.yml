@@ -1,5 +1,5 @@
 # Builds prebuilt upa CLI binaries + the CLAP plugin and attaches them to a GitHub Release.
-# Trigger: push a tag v* (e.g. v2.3.1), or run manually (workflow_dispatch) with an existing tag name.
+# Trigger: push a tag v* (e.g. v2.4.0), or run manually (workflow_dispatch) with an existing tag name.
 # Manual runs may build from another ref (input 'ref', e.g. main) while still naming/uploading the assets for 'tag'.
 name: Release
 
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and publish (e.g. v2.3.1)"
+        description: "Existing tag to build and publish (e.g. v2.4.0)"
         required: true
       ref:
         description: "Optional git ref to build (default: the tag itself). Use e.g. main to pick up build-script fixes made after the tag."

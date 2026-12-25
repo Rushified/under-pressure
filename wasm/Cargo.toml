@@ -1,6 +1,6 @@
 [package]
 name = "underpressure-wasm"
-version = "2.3.1"
+version = "2.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "WebAssembly decoder bindings for Under Pressure (.upa): zero dependencies, raw extern \"C\" exports for browser JS"

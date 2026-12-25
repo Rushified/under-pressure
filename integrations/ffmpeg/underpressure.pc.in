@@ -1,4 +1,4 @@
-# pkg-config template for libunderpressure.  Generate with:  sed -e "s|@prefix@|/usr/local|" -e "s|@VERSION@|2.3.1|" underpressure.pc.in > underpressure.pc
+# pkg-config template for libunderpressure.  Generate with:  sed -e "s|@prefix@|/usr/local|" -e "s|@VERSION@|2.4.0|" underpressure.pc.in > underpressure.pc
 prefix=@prefix@
 exec_prefix=${prefix}
 libdir=${exec_prefix}/lib

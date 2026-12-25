@@ -132,6 +132,6 @@ tresult PLUGIN_API PlayerVST3::setState(IBStream* state) {
 
 BEGIN_FACTORY_DEF("Under Pressure", "https://github.com/Rushified/under-pressure", "mailto:support@example.invalid")
     DEF_CLASS2(INLINE_UID_FROM_FUID(UnderPressure::kProcessorUID), PClassInfo::kManyInstances, kVstAudioEffectClass,
-               "Under Pressure Player", Vst::kDistributable, "Instrument|Sampler|Spatial", "2.3.1", kVstVersionString,
+               "Under Pressure Player", Vst::kDistributable, "Instrument|Sampler|Spatial", "2.4.0", kVstVersionString,
                UnderPressure::PlayerVST3::createInstance)
 END_FACTORY

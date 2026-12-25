@@ -1,4 +1,4 @@
-# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x05 (libunderpressure 2.4-dev; reads 0x01-0x05)
+# Under Pressure (.upa) bitstream specification — UPA1, codec profile 0x05 (libunderpressure 2.4.0; reads 0x01-0x05)
 
 This document describes the container and frame formats exactly as implemented in `src/` (the reference
 implementation is normative where this text is silent). All multi-byte integers are **little-endian**. `uv` = unsigned
@@ -202,7 +202,7 @@ Everything in 0x01-0x03 is unchanged and still decodes; 0x04 adds two root-frame
   Decode note: longer segments mean fewer independently decodable segments, so multithreaded decode can be slower (e.g. a whole-file segment).
 
 
-## 9. Profile 0x05 (v2.4, branch v2.4-dev; not released)
+## 9. Profile 0x05 (v2.4.0)
 Everything in 0x01-0x04 is unchanged and still decodes. A 2.4 encoder writes 0x05 only when a file uses a 0x05 tool; otherwise it writes 0x04.
 2.3.1 decoders reject 0x05 files at the header ("unsupported codec profile").
 
@@ -240,7 +240,7 @@ Measured: #100 full length (13 ch f32 192 kHz, 90 s) at 4 threads: 429,372,383 b
 (2.3.1-style schedule: 927 s). t093 with UPA_MEM_MB=4000: 167,554,422 bytes (identical), peak RSS 7.78 GB -> 3.80 GB, 1315 s.
 
 ### 9.3 Decoder implementation notes (not normative)
-The x86 AVX2 / AVX-512BW decoder undoes LMS stages with register-resident kernels (including 4-tap scalar-register and AVX-512BW 256/512-tap kernels, see CHANGELOG 2.4.0-dev). They use the same wrapping i16 weight
+The x86 AVX2 / AVX-512BW decoder undoes LMS stages with register-resident kernels (including 4-tap scalar-register and AVX-512BW 256/512-tap kernels, see CHANGELOG 2.4.0). They use the same wrapping i16 weight
 and wrapping i32 dot arithmetic as section 5 (wrapping sums are order-independent), so output is identical to the scalar, SSE2, NEON and
 WASM paths; tests/lms_simd.rs and verify_v24.sh check this.
 

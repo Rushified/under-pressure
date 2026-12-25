@@ -1,4 +1,4 @@
-/* libunderpressure v2.3.1 (+ streaming ABI, UPA_STREAMING_ABI 1) - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
+/* libunderpressure v2.4.0 (+ streaming ABI, UPA_STREAMING_ABI 1) - Under Pressure (.upa) lossless tree audio codec. Apache-2.0. */
 #ifndef UNDERPRESSURE_H
 #define UNDERPRESSURE_H
 #include <stddef.h>
