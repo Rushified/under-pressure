@@ -280,5 +280,5 @@ impl<S: RangeSource> UpaStream<S> {
 
 fn placeholder() -> Header {
     Header { sample_rate: 0, format: 0, profile: 1, channels: 0, frame_size: 1, frames_per_seg: 1, total_samples: 0, nseg: 0, root_mode: 0,
-        root_a: 0, root_b: 0, root_pred: false, branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 }
+        root_a: 0, root_b: 0, root_pred: false, solve: vec![], branches: vec![], presets: vec![], spatial_off: 0, spatial_len: 0 }
 }
