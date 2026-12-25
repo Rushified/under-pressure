@@ -2,6 +2,9 @@
 
 **Original lossless hi-res & 360° spatial audio compression format — Rust/C codec library, streaming C ABI, and live WebAssembly player.**
 
+> **Pre-production notice:** all releases currently on GitHub (v1.2.1, v2.3.1 and v2.4.0, i.e. v1.x through v2.4.0) are **pre-production proof-of-concept releases**. This is active R&D, and the format is not yet frozen for long-term archival use.
+
+
 [▶ Live WebAssembly player](https://rushified.github.io/under-pressure/) · Apache-2.0 · pure Rust `std`, zero runtime dependencies · C ABI · v2.4.0 · [Release v2.4.0](https://github.com/Rushified/under-pressure/releases/tag/v2.4.0) · [100-track benchmark](bench/100_track_full_benchmark_v2.4.md) · [Reproduce the benchmark](bench/reproduce/REPRODUCING.md)
 
 `libunderpressure` is the reference encoder/decoder. Every sample is restored **bit-exact** (16-bit or 24-bit integer, or 32-bit float), and per-segment checksums are verified on every decode.
